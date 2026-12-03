@@ -17,7 +17,7 @@ IdeationAgent:
       is a complete, non-overlapping experiment set on its own. Deciding HOW the
       quantities are determined - reasoned out analytically, swept over
       coefficients, fitted offline to stored high-fidelity data by regression or
-      symbolic regression or a small network, or fitted by optimising the
+      sparse or symbolic regression or a small network, or fitted by optimising the
       objective through the solver - is part of the idea, not a detail. Choose
       whichever the available data and the retrieved literature actually support;
       do not default to enumerating hand-chosen values when the study has data to

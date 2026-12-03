@@ -231,7 +231,8 @@ its measured per-case cost and its wall-clock budget before it starts.
 
 **`offline_fit`** — *a-priori*. The correction is fitted to stored high-fidelity fields (LES/DNS
 velocity, turbulent kinetic energy, Reynolds stresses) **before** it meets the solver:
-regression, symbolic regression, or a small network mapping local flow invariants to the
+regression, sparse regression (SINDy), symbolic regression, or a small network mapping local
+flow invariants to the
 correction. The fitted form is then compiled into the model and evaluated. Objective evaluations
 read stored fields rather than running CFD, so a large fit is affordable — tens of thousands of
 sampled cells across every training case, in seconds. The plan names which stored fields are the

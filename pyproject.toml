@@ -28,6 +28,7 @@ dependencies = [
     "psutil>=7.0",
     "langgraph-checkpoint-sqlite>=2.0",
     "prompt_toolkit>=3.0.43",
+    "pysindy>=2.1",
 ]
 
 [project.scripts]
