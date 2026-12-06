@@ -36,3 +36,7 @@ prompt_toolkit>=3.0.43
 deepagents>=0.7.6
 psutil>=7.0
 langgraph-checkpoint-sqlite>=2.0
+
+# Symbolic maths for the manufactured-solution check of solvers
+# (src/cfd_langgraph/solver_ladder.py).
+sympy>=1.14
