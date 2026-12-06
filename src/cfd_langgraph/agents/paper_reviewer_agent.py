@@ -48,6 +48,7 @@ class PaperReviewerAgent:
         reference_report: str = "",
         valid_figure_paths: Optional[List[str]] = None,
         study_brief: str = "",
+        required_sentences: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """
         Review the paper and return pass/fail with recommendations.
@@ -97,6 +98,17 @@ class PaperReviewerAgent:
                 "that exceeds the compute and time limits it sets, is not missing work: do not ask for "
                 "it and do not lower the score for its absence. Ask only that the paper states such a "
                 "limit plainly where it bears on a claim.")
+        # A disclosure the study must carry (a solver the AI system added and
+        # no person reviewed): read as pipeline detail, it was asked out and
+        # the next draft dropped it (agent_solver_live run_20261206_2158).
+        required = [str(s).strip() for s in (required_sentences or []) if str(s).strip()]
+        if required:
+            system = system + (
+                "\n\nREQUIRED DISCLOSURES -- the paper must carry each of these sentences word for word, "
+                "in its methods, beside the solver's repository and commit:\n"
+                + "\n".join(f"- {s}" for s in required).replace("{", "{{").replace("}", "}}")
+                + "\nThey are not pipeline detail: never ask to remove, shorten or reword them, and do "
+                "not lower the score for them. If one is missing, ask for it to be added.")
         # The pipeline writes and re-inserts the figure paths: asked each round
         # for relative paths, the writer was told to keep the exact ones, and the
         # score fell for it every time (shelf_demo_hystrath_20261022_1030).

@@ -76,7 +76,7 @@ SYSTEM_MESSAGE = (
 
 
 def build_prompt(*, case: Path, source: Path, profile: Dict[str, Any], check: Dict[str, Any],
-                 check_cmd: str, timeout_s: int) -> str:
+                 check_cmd: str, timeout_s: int, offline: bool = False) -> str:
     evidence = case_version_evidence(source)
     solver = case_solver(source)
     tutorials = find_tutorials(profile, solver.get("module") or solver.get("application"), limit=4)
@@ -104,9 +104,38 @@ def build_prompt(*, case: Path, source: Path, profile: Dict[str, Any], check: Di
         f"- Check your work with:\n    {check_cmd}\n"
         "  It tries the case on the installed version in a scratch copy (every dictionary read,\n"
         "  mesh built and checked, a few solver steps) and prints a JSON verdict. Call done only\n"
-        "  when it prints \"ok\": true.\n",
+        "  when it prints \"ok\": true.\n"
+        + ("- This shell has no network. Do not download, write or build a program or library, and\n"
+           "  do not use one from elsewhere on this machine (another study's solver shelf or build).\n"
+           "  When the check reports one as not installed here: if it is this installation's own\n"
+           "  under another version's name (an old application name, a foamRun solver module, a\n"
+           "  renamed library), port the case to it. If it is a third-party one, change nothing\n"
+           "  for it and call done: the study adds it to its solver shelf, where it is built and\n"
+           "  tested.\n" if offline else ""),
         f"# Time\nYou have about {timeout_s}s.\n",
     ]
+    missing = check.get("needs_solver") or {}
+    if offline and missing:
+        # Told only "not installed here", a porting agent spent 13 of its 15
+        # turns searching the machine for impesFoam before it left the case
+        # unchanged (agent_solver_live run_20261206_2158). The installation's
+        # own solvers settle it.
+        names = (missing.get("programs") or []) + (missing.get("libraries") or [])
+        modules = profile.get("solver_style") == "modules"
+        own = (profile.get("solver_modules") if modules else profile.get("solver_applications")) or []
+        renamed = profile.get("superseded_solvers") or {}
+        parts.insert(-1, "# Not in this installation\n"
+                     f"The check found no {', '.join(names)} here. This installation's own "
+                     f"{'solver modules (run by foamRun)' if modules else 'solvers'}: {', '.join(own) or '(none found)'}."
+                     + (f"\nOld solver names and the modules that replace them: "
+                        + ", ".join(f"{k} -> {v}" for k, v in renamed.items()) if renamed else "")
+                     + ("\nIts libraries are the files in $FOAM_LIBBIN; one listing shows them."
+                        if missing.get("libraries") else "")
+                     + "\nDecide from these lists and the case's own files whether each missing name is one of "
+                     "these under another version's name. If it is, port the case to it. If it is not, it is a "
+                     "third-party program: say so in TRANSLATION.md and call done at once. Searching this "
+                     "machine for it does not help: the check counts only this installation and the study's "
+                     "validated solver shelf.\n")
     return "\n".join(parts)
 
 
@@ -123,7 +152,9 @@ def translate(*, source: Path, dest: Path, output: Path, openfoam_path: str, mod
     if extra_lib:
         os.environ["LD_LIBRARY_PATH"] = f"{extra_lib}:{os.environ.get('LD_LIBRARY_PATH', '')}"
     target = profile.get("project_dir", openfoam_path)
-    paths = {"extra_path": extra_path, "extra_lib": extra_lib}
+    # What the source builds from its own Make/files counts for the copy,
+    # which holds only its inputs.
+    paths = {"extra_path": extra_path, "extra_lib": extra_lib, "built_from": str(source)}
     result: Dict[str, Any] = {"source": str(source), "case": str(dest), "version": profile.get("label")}
     first = check_case(source, openfoam_path=target, **paths)
     result["initial_check"] = first
@@ -133,15 +164,26 @@ def translate(*, source: Path, dest: Path, output: Path, openfoam_path: str, mod
         _write(output, result)
         return result
 
-    from code_mod_agentic import run_agent_loop  # type: ignore
+    from cfd_langgraph import shelf_agent
+    from code_mod_agentic import SHELL_OFFLINE, run_agent_loop  # type: ignore
+
+    # Where the agent adds solvers, this agent has no network and builds no
+    # program: a starter's translation once cloned and built
+    # porousMultiphaseFoam with no sandbox and no checks (agent_solver_live
+    # run_20261206_2002). It ports to this installation's own equivalent, or
+    # stops and leaves a third-party program to the study's solver shelf.
+    offline = shelf_agent.enabled()
+    if offline:
+        os.environ[SHELL_OFFLINE] = "1"
 
     check_cmd = (f"{sys.executable} {Path(__file__).resolve()} --check --case {dest} --openfoam {target}"
                  + (f" --extra-path {extra_path}" if extra_path else "")
-                 + (f" --extra-lib {extra_lib}" if extra_lib else ""))
+                 + (f" --extra-lib {extra_lib}" if extra_lib else "")
+                 + f" --built-from {source}")
 
     def done_check(_payload: Dict[str, Any]) -> Optional[str]:
         verdict = check_case(dest, openfoam_path=target, **paths)
-        if verdict.get("ok"):
+        if verdict.get("ok") or (offline and verdict.get("needs_solver")):
             return None
         return (f"The case still fails on the installed version at the '{verdict.get('stage')}' stage: "
                 + "; ".join(verdict.get("problems") or []))
@@ -160,14 +202,14 @@ def translate(*, source: Path, dest: Path, output: Path, openfoam_path: str, mod
         timeout_s=timeout_s,
         system_message=SYSTEM_MESSAGE,
         initial_prompt=build_prompt(case=dest, source=source, profile=profile, check=first,
-                                    check_cmd=check_cmd, timeout_s=timeout_s),
+                                    check_cmd=check_cmd, timeout_s=timeout_s, offline=offline),
         done_fields=DONE_FIELDS,
         done_check=done_check,
     )
     final = check_case(dest, openfoam_path=target, **paths)
     changes = dest / "TRANSLATION.md"
     result.update(
-        status="translated" if final.get("ok") else "failed",
+        status="translated" if final.get("ok") else ("needs_solver" if final.get("needs_solver") else "failed"),
         check=final,
         changes=changes.read_text(errors="replace")[:6000] if changes.is_file() else "",
         turns_used=loop.get("turns_used", 0),
@@ -175,6 +217,8 @@ def translate(*, source: Path, dest: Path, output: Path, openfoam_path: str, mod
         trajectory_log=loop.get("trajectory_log", ""),
         agent_summary=(loop.get("final_payload") or {}).get("summary", ""),
     )
+    if final.get("needs_solver"):
+        result["needs_solver"] = final["needs_solver"]
     _write(output, result)
     return result
 
@@ -196,10 +240,12 @@ def main() -> int:
     ap.add_argument("--max-turns", type=int, default=80)
     ap.add_argument("--extra-path", default="", help="folders to put first on PATH (a shelf solver's bin)")
     ap.add_argument("--extra-lib", default="", help="folders to put first on LD_LIBRARY_PATH")
+    ap.add_argument("--built-from", default="", help="the case this one was copied from (its own Make/files)")
     a = ap.parse_args()
     case = Path(a.case).resolve()
     if a.check:
-        verdict = check_case(case, openfoam_path=a.openfoam, extra_path=a.extra_path, extra_lib=a.extra_lib)
+        verdict = check_case(case, openfoam_path=a.openfoam, extra_path=a.extra_path, extra_lib=a.extra_lib,
+                             built_from=a.built_from)
         print(json.dumps(verdict, indent=2))
         return 0 if verdict.get("ok") else 1
     if not a.out or not a.output:

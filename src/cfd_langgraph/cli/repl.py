@@ -991,6 +991,9 @@ def cmd_run(args: argparse.Namespace) -> None:
         out_dir = Path("runs") / f"study_{datetime.now():%Y%m%d_%H%M%S}"
         print(f"(no --out-dir given and none found in the prompt, using {out_dir})")
     out_dir.mkdir(parents=True, exist_ok=True)
+    # The study's real folder, absolute, so a case process in any working
+    # folder can record a solver the agent added in its shelf_record.json.
+    os.environ["CFD_SCIENTIST_INSIDE_STUDY"] = str(out_dir.resolve())
     if prelude_log is not None:
         os.environ.pop("CFD_TOKEN_LOG_DIR", None)
         _bind_token_log(out_dir)
@@ -1074,6 +1077,7 @@ def _start_session(settings: Settings, out_dir: Path, payload: Any) -> None:
 
 
 def cmd_resume(args: argparse.Namespace) -> None:
+    os.environ["CFD_SCIENTIST_INSIDE_STUDY"] = str(Path(args.out_dir).resolve())
     _start_session(get_settings(), Path(args.out_dir), None)
 
 

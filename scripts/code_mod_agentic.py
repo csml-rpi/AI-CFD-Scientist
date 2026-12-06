@@ -186,6 +186,19 @@ def _visible_gpu_minors() -> Optional[List[int]]:
     return minors
 
 
+# Set to "1" by a process whose agent's shell must not reach the network:
+# scripts/translate_case.py where the agent adds solvers, so a starter's
+# translation cannot clone and build a missing solver outside the shelf's
+# sandbox and checks (agent_solver_live run_20261206_2002 did).
+SHELL_OFFLINE = "CFD_SCIENTIST_SHELL_OFFLINE"
+
+
+def _network_args() -> List[str]:
+    """bwrap arguments for the network: none (the host's), or its own empty
+    network namespace when SHELL_OFFLINE is "1"."""
+    return ["--unshare-net"] if os.environ.get(SHELL_OFFLINE, "").strip() == "1" else []
+
+
 def _accelerator_sandbox_args() -> List[str]:
     """bwrap arguments that give the sandbox this run's GPUs, and only those.
 
@@ -831,6 +844,7 @@ class Sandbox:
             "--dev", "/dev",
         ]
         sandbox_cmd += _accelerator_sandbox_args()
+        sandbox_cmd += _network_args()
         sandbox_cmd += [
             "--chdir", str(cwd_p),
             "bash", "-lc", full,

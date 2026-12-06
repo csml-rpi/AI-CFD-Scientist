@@ -119,6 +119,9 @@ def judge(values: Dict[str, Any], expect: List[Dict[str, Any]]) -> List[Dict[str
 def validate(name: str, openfoam_path: str, only: str = "") -> Dict[str, Any]:
     profile = get_profile(openfoam_path)
     solver = shelf.spec(name)
+    if shelf.is_agent(solver):
+        raise SystemExit(f"{name} was added by the agent; scripts/shelf_install.py builds and tests it in "
+                         "its sandbox, and its checks.py is never imported here")
     name = solver["name"]
     rec = shelf.record(name, profile)
     if rec.get("status") not in ("built", "runs", "validated", "failed") or not rec.get("ref"):

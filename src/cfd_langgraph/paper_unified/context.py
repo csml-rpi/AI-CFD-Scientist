@@ -105,4 +105,15 @@ def build_planner_payload(
     ]
     if starter_understanding_note:
         parts.insert(1, f"\nSTARTER FOLDER CONTEXT (authoritative — flow params, formula, reference data):\n{starter_understanding_note}\n")
+    # Cases run with a solver the agent added and tested itself: the paper's
+    # methods must say which, from where, how it was tested, and that no
+    # person reviewed it.
+    from cfd_langgraph.shelf_agent import provenance
+
+    added = provenance(Path(run_dir))
+    if added:
+        parts.insert(1, "\nSOLVERS THE AI SYSTEM ADDED TO RUN THIS STUDY (a required disclosure, not "
+                        "pipeline detail: the methods name each one's repository and commit, give the "
+                        "test it passed before use, and carry its sentence word for word; keep all of "
+                        f"this through every revision):\n{added}\n")
     return "\n".join(parts)

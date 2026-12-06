@@ -114,19 +114,34 @@ PREFLIGHT_STAGE_NAMES = {
 TOLERANCE = 0.05  # 5%
 
 
-def _tex_text(tex: Path, depth: int = 0) -> str:
+# After an even run of backslashes (\\ is a line break) a % starts a comment,
+# which takes its line end with it, and \input is a command; after an odd
+# run they are escaped.
+_TEX_COMMENT = re.compile(r"(?<!\\)((?:\\\\)*)%[^\n]*(?:\n[ \t]*)?")
+_TEX_INPUT = re.compile(r"(?<!\\)(?:\\\\)*(\\(?:input|include)\s*\{)")
+
+
+def _tex_text(tex: Path, depth: int = 0, as_compiled: bool = False) -> str:
     """The LaTeX source with every \\input{...} and \\include{...} replaced by
     the file it names (relative to the file it is in; .tex added when the name
     has no suffix). A manager rewrote main.tex as one \\input of
     sections/body.tex, and every check that reads main.tex saw one line
-    (nn_in_solver_demo_20261022_1129)."""
+    (nn_in_solver_demo_20261022_1129). ``as_compiled``: comments go first in
+    each file, so a commented-out \\input reads nothing, and \\input {name}
+    is read as LaTeX reads it."""
     text = Path(tex).read_text(errors="replace")
+    if as_compiled:
+        text = _TEX_COMMENT.sub(r"\1", text)
     if depth >= 5:
         return text
     out: List[str] = []
     pos = 0
     while True:
-        starts = [i for i in (text.find("\\input{", pos), text.find("\\include{", pos)) if i >= 0]
+        if as_compiled:
+            found = _TEX_INPUT.search(text, pos)
+            starts = [found.start(1)] if found else []
+        else:
+            starts = [i for i in (text.find("\\input{", pos), text.find("\\include{", pos)) if i >= 0]
         if not starts:
             out.append(text[pos:])
             return "".join(out)
@@ -141,7 +156,7 @@ def _tex_text(tex: Path, depth: int = 0) -> str:
         if not target.suffix:
             target = target.with_suffix(".tex")
         out.append(text[pos:start])
-        out.append(_tex_text(target, depth + 1) if target.is_file() else text[start:end + 1])
+        out.append(_tex_text(target, depth + 1, as_compiled) if target.is_file() else text[start:end + 1])
         pos = end + 1
 
 
@@ -2441,8 +2456,80 @@ def _check_paper_stage(out_dir: Path, route: int) -> Tuple[List[str], List[str]]
     nc_failures, nc_warnings = _check_paper_numeric_consistency(out_dir, route)
     failures.extend(nc_failures)
     warnings.extend(nc_warnings)
+    failures.extend(_check_agent_solver_disclosure(out_dir))
 
     return failures, warnings
+
+
+def _latex_plain(text: str) -> str:
+    """LaTeX source as the words it sets: comments (with their line end),
+    commands and braces gone; a line break (\\\\) or control space as a
+    space, a discretionary hyphen (\\-) as nothing, an escaped character as
+    itself; spacing collapsed, lower case."""
+    text = _TEX_COMMENT.sub(r"\1", text)
+    text = re.sub(r"\\\\\*?(?:\[[^\]]*\])?", " ", text).replace("\\-", "")
+    text = re.sub(r"\\([_&%$#])", r"\1", text)
+    text = re.sub(r"\\[A-Za-z]+\*?", " ", text)
+    text = re.sub(r"\\[^A-Za-z]", " ", text).replace("~", " ")
+    return re.sub(r"\s+", " ", re.sub(r"[{}]", "", text)).strip().lower()
+
+
+def _says(plain: str, words: str, before: str, after: str = "") -> bool:
+    """``words`` in ``plain``, not run on from a longer name: no character of
+    class ``before`` just ahead of it, none of ``after`` just behind."""
+    return bool(words) and re.search(f"(?<!{before}){re.escape(words)}" + (f"(?!{after})" if after else ""),
+                                     plain) is not None
+
+
+def _check_agent_solver_disclosure(out_dir: Path) -> List[str]:
+    """H36 (hard): for each solver the AI system added and the study's cases
+    ran with, main.tex names its repository and commit and carries its
+    disclosure sentence word for word. The first draft of a paper carried
+    them; a review had them taken out as pipeline detail and the final paper
+    did not (agent_solver_live run_20261206_2158)."""
+    tex = out_dir / "paper" / "main.tex"
+    if not tex.is_file():
+        return []
+    try:
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        from cfd_langgraph.shelf_agent import RECORD_NAME, disclosures
+
+        # Read leniently elsewhere, a record that is there but unreadable
+        # would list no solver, and the paper would pass with no disclosure.
+        record = out_dir / RECORD_NAME
+        if record.is_symlink():
+            raise ValueError("it is a link, which the study's own reader does not follow")
+        if record.exists():
+            doc = json.loads(record.read_text())
+            if not isinstance(doc, dict) or not isinstance(doc.get("cases", []), list):
+                raise ValueError("not a record of the study's solvers")
+            if not all(isinstance(c, dict) and isinstance(c.get("solver"), str) and c["solver"].strip()
+                       for c in doc.get("cases", [])):
+                raise ValueError("a case entry names no solver")
+        added = disclosures(out_dir)
+    except Exception as exc:  # noqa: BLE001 - an unreadable record is reported, not skipped
+        return [f"H36 agent_solver_disclosed=unknown: the study's solver record could not be read ({exc})"]
+    if not added:
+        return []
+    plain = _latex_plain(_tex_text(tex, as_compiled=True))
+    failures = []
+    for d in added:
+        repo = re.sub(r"^[a-z]+://[^/]+/", "", d["repo"].lower()).removesuffix(".git").strip("/")
+        missing = [what for what, found in (
+            # o/r.git is o/r; o/r.v2 and o/r2 are other repositories
+            ("its repository", _says(plain, repo, "[a-z0-9_.-]",
+                                     r"[a-z0-9_-]|\.(?!git(?![a-z0-9_.-]))[a-z0-9_-]")),
+            ("its commit", _says(plain, d["commit"][:7].lower(), "[0-9a-f]")),
+            ("its disclosure sentence", _says(plain, _latex_plain(d["sentence"]), "[a-z0-9_-]")),
+        ) if not found]
+        if missing:
+            failures.append(
+                f"H36 agent_solver_disclosed=false: paper/main.tex lacks {', '.join(missing)} for {d['name']}, "
+                f"a solver the AI system added and no person reviewed. The methods must name its repository "
+                f"({d['repo']}) and commit ({d['commit'][:12]}) and carry, word for word: \"{d['sentence']}\"")
+    return failures
 
 
 def _check_paper_numeric_consistency(out_dir: Path,

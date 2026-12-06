@@ -30,6 +30,9 @@ from cfd_langgraph import solver_shelf as shelf  # noqa: E402
 from cfd_langgraph.foam_native.openfoam_env import resolve_openfoam_env  # noqa: E402
 from cfd_langgraph.openfoam_version import get_profile  # noqa: E402
 
+# Starts the last line an install of an agent entry prints: its own result.
+RESULT_MARK = "@@SHELF_INSTALL_RESULT@@ "
+
 
 def build_env(profile: Dict[str, Any], bdir: Path, jobs: int, extra: Dict[str, str],
               recipe_dir: str = "") -> Dict[str, str]:
@@ -129,6 +132,8 @@ def install(name: str, openfoam_path: str, jobs: int, timeout: int) -> Dict[str,
     if not profile.get("ok"):
         raise SystemExit(f"could not read the OpenFOAM installation at {openfoam_path!r}")
     solver = shelf.spec(name)
+    if shelf.is_agent(solver):
+        raise SystemExit(f"{name} was added by the agent; it is built by cfd_langgraph.shelf_agent.install")
     name = solver["name"]
     entry = shelf.build_entry(solver, profile)
     bdir = shelf.build_dir(name, profile)
@@ -167,7 +172,31 @@ def main() -> int:
     ap.add_argument("--openfoam", default="", help="WM_PROJECT_DIR (default: the configured installation)")
     ap.add_argument("--jobs", type=int, default=16)
     ap.add_argument("--timeout", type=int, default=4 * 3600)
+    ap.add_argument("--revision", type=int, default=None,
+                    help="an entry the agent added: the revision to build and test (default: the newest)")
+    ap.add_argument("--study-dir", default="", help="an entry the agent added: the study to record it in")
     a = ap.parse_args()
+    solver = shelf.registry().get(a.name)
+    if solver is not None and shelf.is_agent(solver):
+        # An entry the agent added: built and tested in one sandboxed run
+        # (cfd_langgraph.shelf_agent), never by shelf_validate.py.
+        from cfd_langgraph import shelf_agent
+
+        try:
+            doc = shelf_agent.install(a.name, a.revision, a.openfoam, a.jobs, a.timeout,
+                                      Path(a.study_dir) if a.study_dir else None)
+        except (shelf_agent.Refused, shelf_agent.Busy) as exc:
+            print(json.dumps({"status": "refused", "reason": str(exc)}, indent=2))
+            print(RESULT_MARK + json.dumps({"status": "refused", "reason": str(exc)}))
+            return 1
+        print(json.dumps({k: doc.get(k) for k in (
+            "status", "revision", "attempt", "version", "commit", "build_rc", "problems", "label")}, indent=2))
+        print(json.dumps({"checks": [{k: c.get(k) for k in ("name", "passed", "values", "before", "error",
+                                                           "evidence")} for c in doc.get("checks", [])]}))
+        # The one line a caller reads: this run's own attempt, never the
+        # newest one on disk (another process may have finished one since).
+        print(RESULT_MARK + json.dumps({k: doc.get(k) for k in ("status", "revision", "attempt")}))
+        return 0 if doc.get("status") == "validated" else 1
     doc = install(a.name, a.openfoam, a.jobs, a.timeout)
     print(json.dumps({k: doc.get(k) for k in ("status", "version", "ref", "build_rc", "problems", "reason")},
                      indent=2))

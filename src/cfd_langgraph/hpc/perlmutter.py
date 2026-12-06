@@ -323,6 +323,15 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
     wall-clock limit (use with rerun_of so both run in the same folder)."""
     cfg = HpcConfig.from_env()
     case_dir = Path(case_dir)
+    # A solver the agent added is built and tested on this machine only, and
+    # runs only in the cases that name it here (cfd_langgraph.shelf_agent).
+    from cfd_langgraph.shelf_agent import named_by_case
+
+    added = named_by_case(case_dir, commands)
+    if added:
+        return {"ok": False, "error": f"this case or its commands use, or may use, {', '.join(added)}: a solver "
+                                      "added and tested by the agent on this machine; such a case runs here, "
+                                      "not on Perlmutter"}
     if qos not in QOS:
         return {"ok": False, "error": f"qos must be one of {QOS}"}
     walltime_s = parse_walltime(time_limit)

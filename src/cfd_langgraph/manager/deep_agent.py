@@ -85,6 +85,17 @@ Sequence for a standard study:
    `shelf_solvers` with the research topic. Use a third-party solver only if it reports
    `usable: true`; one that matches but is not built can be built and validated with
    `shelf_install`. A requirement that uses one names it.
+   If none matches, or none that matches can be built here, and `shelf_solvers` reports
+   `agent_solvers_allowed: true`, add one: find an open-source OpenFOAM solver for the
+   installed version (`shelf_search` with a few words, several times; `shelf_refs` for the
+   branch that matches the installed version), `shelf_fetch` it, read its README, build
+   script and tutorials, write its entry and a check against a reference that does not
+   come from the solver (`shelf_add`), then `shelf_install` it. Use it only if it reports
+   `usable: true`.
+   Such a published, validated solver comes before a solver written for this study, even
+   when the approved hypothesis proposes writing one: the hypothesis fixes what is studied,
+   not which solver runs it. Write a solver for the study only when no published one can be
+   fetched, built and validated here, and say in the requirements why.
    If the study puts a neural network inside the solver -- one trained through the
    solver's adjoint (DAFoam's regressionModel) or a trained PyTorch network evaluated in a
    case -- give the network's side to the `task` tool with subagent_type="nn-coupler":
@@ -364,12 +375,13 @@ _TOOLS_NOT_FOR_MODE = {
         "propose_and_rank_hypotheses", "advance_with_approved_hypotheses",
         "generate_case_requirements", "run_mesh_gate", "interpret_case", "analyze_all_cases",
         "restore_last_success", "write_paper", "task", "shelf_solvers", "shelf_install",
+        "shelf_search", "shelf_refs", "shelf_fetch", "shelf_add",
         "nn_export", "nn_from_dafoam", "nn_check_parity", "nn_check_case", "nn_coded_entries",
     },
     "surrogate": _IMPL_TOOLS | {
         "generate_case_requirements", "run_mesh_gate", "oed_prepare_baseline",
         "interpret_case", "analyze_all_cases", "restore_last_success", "write_paper", "shelf_solvers",
-        "shelf_install",
+        "shelf_install", "shelf_search", "shelf_refs", "shelf_fetch", "shelf_add",
         "nn_export", "nn_from_dafoam", "nn_check_parity", "nn_check_case", "nn_coded_entries",
     },
     "solver": set(_IMPL_TOOLS),
