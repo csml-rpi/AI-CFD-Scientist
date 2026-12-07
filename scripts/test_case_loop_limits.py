@@ -528,6 +528,32 @@ with tempfile.TemporaryDirectory() as tmp:
     check("while the failure lines differ", loop._failure_line(case, since=started) != line, True)
     check("reports from before the run are not its verdict", loop._run_verdicts(case, time.time() + 60), [])
 
+print("== 21. a new case's files all put in one invented folder are written at the case's top")
+with tempfile.TemporaryDirectory() as tmp:
+    def subtasks(*paths: str) -> list:
+        return [{"folder_name": str(Path(p).parent).strip("."), "file_name": Path(p).name, "description": p}
+                for p in paths]
+
+    empty = Path(tmp)
+    flat = loop._without_invented_top_folder(empty, subtasks("eq/system/controlDict", "eq/0/U", "eq/Allrun"))
+    check("the invented folder is dropped from every file",
+          [(s["folder_name"], s["file_name"], s["description"]) for s in flat],
+          [("system", "controlDict", "eq/system/controlDict"), ("0", "U", "eq/0/U"), ("", "Allrun", "eq/Allrun")])
+    flat = loop._without_invented_top_folder(empty, subtasks("eq/system/controlDict", "eq/.config/settings.json",
+                                                             "eq/0/sub/U"))
+    check("a dotted or deeper folder keeps its name", [s["folder_name"] for s in flat], ["system", ".config", "0/sub"])
+    for why, kept in (("not every file is in it", subtasks("eq/system/controlDict", "Allrun")),
+                      ("two folders", subtasks("eq/system/controlDict", "other/0/U")),
+                      ("the case's own system/", subtasks("system/controlDict", "system/fvSchemes")),
+                      ("a folder that holds no case", subtasks("scripts/a.py", "scripts/b.py")),
+                      ("an absolute path", subtasks("eq/system/controlDict", "/abs/0/U")),
+                      ("no files", [])):
+        check(f"kept as written: {why}", loop._without_invented_top_folder(empty, kept), kept)
+    (empty / "constant").mkdir()
+    kept = subtasks("timing_case/system/controlDict", "timing_case/constant/K")
+    check("kept as written: the case already has its folders (a copy of itself inside)",
+          loop._without_invented_top_folder(empty, kept), kept)
+
 print()
 print("FAILURES:", FAILURES if FAILURES else "none")
 sys.exit(1 if FAILURES else 0)

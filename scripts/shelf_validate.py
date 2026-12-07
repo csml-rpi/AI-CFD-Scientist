@@ -23,6 +23,8 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
+import numbers
 import shutil
 import subprocess
 import sys
@@ -100,20 +102,37 @@ def port_tutorial(case: Path, tutorial: Path, bdir: Path, profile: Dict[str, Any
 
 
 def judge(values: Dict[str, Any], expect: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Each expectation against the measured values. A value, reference or
+    tolerance that is not a finite number (inf, nan, text, a bool) never
+    passes, nor does a missing reference or tolerance: any value used to
+    pass against an infinite tolerance, and True against a reference 1."""
+    def finite(x: Any) -> bool:
+        return isinstance(x, numbers.Real) and not isinstance(x, bool) and math.isfinite(x)
+
     out = []
     for e in expect:
-        v = values.get(e["quantity"])
-        ref = float(e["reference"])
+        v = values.get(e.get("quantity")) if isinstance(values, dict) else None
         entry = {**e, "value": v}
-        if not isinstance(v, (int, float)) or v != v:
+        ref = e.get("reference")
+        tol = e.get("abs_tol") if "abs_tol" in e else e.get("rel_tol")
+        if not (finite(ref) and finite(tol)) or tol < 0:
+            entry.update(passed=False, why="the reference or tolerance is missing or not a finite number")
+        elif not finite(v):
             entry.update(passed=False, why="not measured")
         elif "abs_tol" in e:
-            entry.update(error=abs(v - ref), passed=abs(v - ref) <= float(e["abs_tol"]))
+            entry.update(error=abs(v - ref), passed=abs(v - ref) <= tol)
         else:
             rel = abs(v - ref) / abs(ref) if ref else float("inf")
-            entry.update(error=rel, passed=rel <= float(e["rel_tol"]))
+            entry.update(error=rel, passed=rel <= tol)
         out.append(entry)
     return out
+
+
+def expect_line(e: Dict[str, Any]) -> str:
+    """One judged expectation as the report prints it; an expectation with
+    no reference is printed too, before the record is written."""
+    return (f"    {e.get('quantity')}: {e.get('value')} vs {e.get('reference')} "
+            f"({'ok' if e.get('passed') else 'OUT'}; {e.get('why') or e.get('error')})")
 
 
 def validate(name: str, openfoam_path: str, only: str = "") -> Dict[str, Any]:
@@ -143,7 +162,7 @@ def validate(name: str, openfoam_path: str, only: str = "") -> Dict[str, Any]:
         if check.get("translate", True) and not check.get("in_place"):
             case = port_tutorial(case, tutorial, bdir, profile, check)
         ctx = {"src": bdir / "src", "bdir": bdir, "profile": profile, "env": env, "run": run}
-        entry: Dict[str, Any] = {"name": check["name"], "case": str(case),
+        entry: Dict[str, Any] = {"name": check["name"], "case": str(case), "tutorial": check["tutorial"],
                                  "reference_source": check.get("source", "")}
         try:
             if check.get("prepare"):
@@ -160,8 +179,7 @@ def validate(name: str, openfoam_path: str, only: str = "") -> Dict[str, Any]:
         results.append(entry)
         print(f"[{'PASS' if entry.get('passed') else 'FAIL'}] {name}: {check['name']}", flush=True)
         for e in entry.get("expect") or []:
-            print(f"    {e['quantity']}: {e.get('value')} vs {e['reference']} "
-                  f"({'ok' if e.get('passed') else 'OUT'}; {e.get('why') or e.get('error')})", flush=True)
+            print(expect_line(e), flush=True)
     if only:
         results = [c for c in rec.get("checks") or [] if c.get("name") != only] + results
     status, results = verdict(results, checks)
