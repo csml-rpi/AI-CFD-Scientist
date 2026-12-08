@@ -2,8 +2,9 @@
 and the checks the agent wrote for it.
 
 Everything here runs in a bubblewrap sandbox built from an empty root: the
-system's /usr, the few /etc files programs need and the OpenFOAM
-installation, read-only; only the folders a step must write are writable.
+system's /usr, the few /etc files programs need, TeX's and fontconfig's
+system files and the OpenFOAM installation, read-only; only the folders a
+step must write are writable.
 There is no network (loopback stays, so MPI works) unless the step is the
 download, no home folder, no inherited environment (OpenFOAM's own bashrc
 builds it inside the sandbox), its own process namespace (nothing it starts
@@ -18,9 +19,11 @@ What it cannot stop: an escape through the kernel or bubblewrap itself.
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
 import json
 import os
+import pwd
 import shlex
 import shutil
 import signal
@@ -35,11 +38,13 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 BWRAP = "/usr/bin/bwrap"
 # The environment bubblewrap itself starts with.
 LAUNCH_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
-# /etc files a build, an OpenFOAM run or MPI needs; nothing else of /etc is
-# visible (it can hold readable configuration and credentials, as
-# /etc/environment can).
+# /etc files a build, an OpenFOAM run or MPI needs, and fontconfig's
+# configuration; nothing else of /etc is visible (it can hold readable
+# configuration and credentials, as /etc/environment can).
 ETC_FILES = ("passwd", "group", "nsswitch.conf", "ld.so.cache", "ld.so.conf", "ld.so.conf.d",
-             "alternatives", "localtime", "hosts", "hostname", "openmpi")
+             "alternatives", "localtime", "hosts", "hostname", "openmpi", "fonts")
+# fontconfig's font cache, so a plotting script does not scan every font.
+VAR_DATA = ("/var/cache/fontconfig",)
 # What the download also needs: name resolution and certificates.
 ETC_FETCH = ("resolv.conf", "gai.conf", "host.conf", "ssl", "ca-certificates")
 HOME = "/tmp/home"
@@ -70,6 +75,36 @@ def _system_binds() -> List[str]:
     return args
 
 
+@functools.lru_cache(maxsize=1)
+def tex_trees() -> Tuple[Path, ...]:
+    """The TeX folders outside /usr that pdflatex reads: its formats
+    (TEXMFSYSVAR; /var/lib/texmf on Debian and Ubuntu), its configuration
+    (TEXMFSYSCONFIG) and TEXMFLOCAL. Without them pdflatex inside stops with
+    "I can't find the format file `pdflatex.fmt'!": a manager's own script
+    that compiled its paper did, and the manager dropped packages from the
+    paper to get round it (run_sandbox_20261208_1317). Never the home folder
+    ($HOME or the account's), a folder holding it or a top-level folder such
+    as /var. Looked up once per process."""
+    homes = {Path.home().resolve(), Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()}
+    found: List[Path] = []
+    for var in ("TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFLOCAL"):
+        try:
+            value = subprocess.run(["kpsewhich", "-var-value", var], capture_output=True, text=True,
+                                   timeout=30).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for part in value.split(os.pathsep):
+            part = part.strip().lstrip("!")
+            if not part:
+                continue
+            folder = Path(part).resolve()
+            if (folder.is_dir() and len(folder.parts) > 2 and Path("/usr") not in folder.parents
+                    and all(folder != h and h not in folder.parents and folder not in h.parents for h in homes)
+                    and folder not in found):
+                found.append(folder)
+    return tuple(found)
+
+
 def argv(cmd: Sequence[str], *, workdir: Path, rw: Iterable[Path] = (), ro: Iterable[Path] = (),
          network: bool = False, env: Optional[Dict[str, str]] = None,
          scratch: Optional[Path] = None,
@@ -91,6 +126,8 @@ def argv(cmd: Sequence[str], *, workdir: Path, rw: Iterable[Path] = (), ro: Iter
     args += _system_binds()
     for name in ETC_FILES + (ETC_FETCH if network else ()):
         args += ["--ro-bind-try", f"/etc/{name}", f"/etc/{name}"]
+    for path in (*VAR_DATA, *tex_trees()):
+        args += ["--ro-bind-try", str(path), str(path)]
     args += ["--proc", "/proc", "--dev", "/dev"]
     if scratch is not None:
         (scratch / "tmp").mkdir(parents=True, exist_ok=True)

@@ -140,28 +140,6 @@ def _tex_search_env(paper_dir: Path) -> dict:
     return env
 
 
-def _tex_trees() -> list:
-    """The TeX folders outside /usr that pdflatex reads (its formats in
-    TEXMFSYSVAR, its configuration in TEXMFSYSCONFIG, TEXMFLOCAL), for a
-    sandbox that otherwise holds only /usr; never one in the home folder."""
-    import os
-
-    home = Path.home().resolve()
-    found = []
-    for var in ("TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFLOCAL"):
-        try:
-            value = subprocess.run(["kpsewhich", "-var-value", var], capture_output=True, text=True,
-                                   timeout=30).stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            continue
-        for part in value.split(os.pathsep):
-            folder = Path(part.lstrip("!")).resolve() if part.strip("!") else None
-            if folder is not None and folder.is_dir() and folder != home and home not in folder.parents \
-                    and folder not in home.parents and folder not in found:
-                found.append(folder)
-    return found
-
-
 def _graphics_found(tex_path: Path, cwd: Path) -> int:
     """How many of the paper's \\includegraphics files exist from ``cwd``."""
     text = Path(tex_path).read_text(errors="replace")
@@ -231,7 +209,8 @@ def compile_tex_to_pdf(
     # A paper of a study exposed to solver code nobody reviewed may load what
     # a case's program left (a .sty beside a figure): pdflatex runs in the
     # sandbox of case_sandbox there, from the paper's folder, the only one it
-    # may write, with no shell escape.
+    # may write, with no shell escape. Every sandbox shows TeX's own folders
+    # read-only (untrusted.tex_trees).
     from cfd_langgraph import case_sandbox
 
     boxed = case_sandbox.needed(out_dir, tex_path)
@@ -245,7 +224,7 @@ def compile_tex_to_pdf(
             proc = case_sandbox.run(
                 ["env", f"TEXINPUTS={tex_env['TEXINPUTS']}", "pdflatex", "-no-shell-escape",
                  *cmd[1:-1], tex_path.name],
-                cwd=out_dir, case=out_dir, records=False, ro=_tex_trees(), env=tex_env,
+                cwd=out_dir, case=out_dir, records=False, env=tex_env,
                 capture_output=True, text=True, errors="replace", timeout=600,
             )
         else:

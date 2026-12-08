@@ -63,6 +63,11 @@ def _setup(tmp: Path) -> None:
     proc = subprocess.Popen(["true"])
     proc.wait()
     DEAD_PID = proc.pid
+    # The TeX folders every sandbox shows, looked up for real before a test
+    # records the programs started (the lookup would be recorded, and cached
+    # empty).
+    U.tex_trees.cache_clear()
+    U.tex_trees()
 
 
 def _study(name: str, exposed: bool = True) -> Path:
@@ -1634,6 +1639,48 @@ def test_live4_cross_experiment_sandboxed() -> None:
     assert (study / "decision.json").read_text() == '"study decision"'
 
 
+def test_live5_tex_and_fonts() -> None:
+    """Live run 3: a manager's own run_python script ran pdflatex on its
+    paper in an exposed study; inside, pdflatex found no format file
+    (/var/lib/texmf is outside /usr), and the manager dropped packages from
+    the paper to get round it. Every sandbox now shows TeX's own folders and
+    fontconfig's configuration read-only; never the home folder or a
+    top-level folder."""
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    U.tex_trees.cache_clear()
+    trees = U.tex_trees()
+    for tree in trees:
+        assert len(tree.parts) > 2 and tree != home and home not in tree.parents \
+            and tree not in home.parents and Path("/usr") not in tree.parents, tree
+    args = U.argv(["true"], workdir=TMP)
+    pairs = {(args[i + 1], args[i + 2]) for i, a in enumerate(args[:-2]) if a == "--ro-bind-try"}
+    for path in ("/etc/fonts", *U.VAR_DATA, *map(str, trees)):
+        assert (path, path) in pairs, path
+    if not shutil.which("pdflatex") or not trees:
+        print("     (no TeX here: the compile itself is not tried)")
+        return
+    study = _study("tex5")
+    tool = _tools(study)
+    (study / "paper_t").mkdir()
+    (study / "paper_t" / "t.tex").write_text(
+        "\\documentclass{article}\n\\usepackage[T1]{fontenc}\n\\usepackage{microtype}\n"
+        "\\begin{document}Front at $x_f$.\\end{document}\n")
+    (study / "tex.py").write_text(
+        "import subprocess, shutil\n"
+        "p = subprocess.run(['pdflatex', '-interaction=nonstopmode', '-halt-on-error', 't.tex'],\n"
+        "                   cwd='paper_t', capture_output=True, text=True, errors='replace')\n"
+        "print('pdflatex rc', p.returncode)\n"
+        "print(p.stdout[-400:])\n"
+        "if shutil.which('fc-list'):\n"
+        "    f = subprocess.run(['fc-list'], capture_output=True, text=True)\n"
+        "    print('fc-list fonts', len(f.stdout.splitlines()), 'errors', 'Fontconfig error' in f.stderr)\n")
+    got = tool["run_python"]("tex.py", timeout_s=600)
+    out = got.get("stdout_tail", "")
+    assert "pdflatex rc 0" in out and (study / "paper_t" / "t.pdf").is_file(), got
+    if "fc-list fonts" in out:
+        assert "errors False" in out and "fc-list fonts 0 " not in out, out
+
+
 def test_review7_copies_and_inputs() -> None:
     """Review 7: no copy is written through a link on the way to its
     destination; a given file from an exposed study exposes the case; a
@@ -1760,7 +1807,8 @@ def main() -> int:
              test_review5_manifest_and_log, test_review5_writers_and_cases, test_review5_record_links_and_readers,
              test_review5_copies_starts_and_nn, test_review6_scripts_and_launches, test_review6_copies_and_reads,
              test_review6_manifest_uses, test_review7_steps, test_review7_copies_and_inputs,
-             test_review7_manifest_and_logs, test_review8_gate, test_live4_cross_experiment_sandboxed]
+             test_review7_manifest_and_logs, test_review8_gate, test_live4_cross_experiment_sandboxed,
+             test_live5_tex_and_fonts]
     only = sys.argv[1:]
     failed = 0
     saved = dict(os.environ)

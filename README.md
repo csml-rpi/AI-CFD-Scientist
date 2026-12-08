@@ -433,8 +433,9 @@ that lead out of it or special files, and the copy is marked too. A paper in an 
 
 - **Writes:** only the folder it works on: a case, plus its own folder for a figure script.
   The framework's records in that folder stay read-only.
-- **Reads:** the system, OpenFOAM, the shelf, Python, this repository's code and the study.
-  Not your home folder.
+- **Reads:** the system (including TeX's and fontconfig's own files, so a script can run
+  pdflatex), OpenFOAM, the shelf, Python, this repository's code and the study. Not your home
+  folder.
 - **Environment:** OpenFOAM's own settings and a short list of others. Your API keys and the
   rest of your environment stay out.
 - No network and a private `/tmp`. Nothing it starts outlives the run.
