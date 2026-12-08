@@ -406,7 +406,8 @@ A study on a machine whose shelf holds no agent code runs exactly as before.
 - every case's `Allrun` and `Allrun.extend`, and `Allrun.post`;
 - blockMesh, checkMesh and foamDictionary on case files;
 - the starter check;
-- the figure scripts, the mesh gate's measurement scripts and the paper's figure script;
+- the figure scripts, the mesh gate's measurement scripts, the cross-experiment analysis script and the
+  paper's figure script;
 - the manager's `run_python`;
 - pdflatex, when it builds the paper (with no shell escape), and the audit's PDF tools;
 - every command of the agent that ports starter cases, on an exposed study's files.

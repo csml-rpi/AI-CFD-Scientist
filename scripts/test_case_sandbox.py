@@ -1594,6 +1594,46 @@ def test_review8_gate() -> None:
         pass
 
 
+def test_live4_cross_experiment_sandboxed() -> None:
+    """Live run 3: in an exposed study the cross-experiment analysis script
+    was refused, so the paper step found no analysis and a 53-minute paper
+    attempt was lost. It now runs in the sandbox: the study and its cases
+    readable, only its own folder writable, the home folder unseen."""
+    from langchain_core.messages import AIMessage
+
+    from cfd_langgraph.agents.analysis_agent import AnalysisAgent
+
+    study = _study("cross9")
+    script = (
+        "import os, pathlib\n"
+        "out = pathlib.Path('cross_experiment_analysis')\n"
+        "rows = open('cases/case_001/system/controlDict').read()\n"
+        "def t(f):\n"
+        "    try:\n        f(); return 'YES'\n    except Exception:\n        return 'no'\n"
+        "home = t(lambda: open(%r).read())\n"
+        "outside = t(lambda: open('decision.json', 'w').write('forged'))\n"
+        "(out / 'data_processing_report.md').write_text('read=%%d home=%%s outside=%%s' %% "
+        "(len(rows), home, outside))\n" % str(TMP / "home" / "secret.txt"))
+
+    class FakeLLM:
+        def invoke(self, messages):
+            system = str(messages[0].content)
+            if "planner" in system:
+                return AIMessage(content='{"needs_processing": true, "objectives": ["fronts"], "rationale": "r"}')
+            if "Python" in system or "script" in system:
+                return AIMessage(content=script)
+            return AIMessage(content="[]")
+
+    agent = AnalysisAgent.__new__(AnalysisAgent)
+    agent.model, agent.llm = "fake", FakeLLM()
+    got = agent.run_cross_experiment_data_processing(
+        "topic", [{"simulation_id": "case_001", "case_name": "a", "sim_dir": str(study / "cases" / "case_001")}],
+        study, max_retries=1)
+    report = (study / "cross_experiment_analysis" / "data_processing_report.md").read_text()
+    assert "home=no" in report and "outside=no" in report and "read=0" not in report, (report, got)
+    assert (study / "decision.json").read_text() == '"study decision"'
+
+
 def test_review7_copies_and_inputs() -> None:
     """Review 7: no copy is written through a link on the way to its
     destination; a given file from an exposed study exposes the case; a
@@ -1720,7 +1760,7 @@ def main() -> int:
              test_review5_manifest_and_log, test_review5_writers_and_cases, test_review5_record_links_and_readers,
              test_review5_copies_starts_and_nn, test_review6_scripts_and_launches, test_review6_copies_and_reads,
              test_review6_manifest_uses, test_review7_steps, test_review7_copies_and_inputs,
-             test_review7_manifest_and_logs, test_review8_gate]
+             test_review7_manifest_and_logs, test_review8_gate, test_live4_cross_experiment_sandboxed]
     only = sys.argv[1:]
     failed = 0
     saved = dict(os.environ)
