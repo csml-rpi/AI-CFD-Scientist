@@ -226,16 +226,27 @@ def view_command(cmd: List[str], manifest_path: Optional[str]) -> List[str]:
     return [bwrap, "--dev-bind", "/", "/", *binds, "--", *cmd]
 
 
-def find_manifest(run_dir: Optional[Path] = None) -> Optional[str]:
+def find_manifest(run_dir: Optional[Path] = None, *, outside: Optional[Path] = None) -> Optional[str]:
     """This study's manifest: named in the environment, or else found in the
     study folder above ``run_dir``. The folder lookup does not depend on how a
     build process was launched: on dlr_airfoil_codex_20261008 the launcher's
     environment was captured before the manifest existed, the variable never
-    reached two candidates, and both scored themselves on the test set."""
+    reached two candidates, and both scored themselves on the test set.
+    ``outside``: a folder whose programs may write anything (a study exposed
+    to code nobody reviewed, case_sandbox); a manifest in it is not the
+    framework's and is passed over."""
     import os
 
+    fence = Path(outside).resolve() if outside is not None else None
+
+    def trusted(path: Path) -> bool:
+        if fence is None:
+            return True
+        real = Path(os.path.realpath(path))
+        return not (real == fence or fence in real.parents or os.path.islink(path))
+
     named = os.environ.get(MANIFEST_ENV)
-    if named and Path(named).is_file():
+    if named and Path(named).is_file() and trusted(Path(named)):
         return named
     if run_dir is not None:
         for folder in (Path(run_dir), *Path(run_dir).resolve().parents):
@@ -244,7 +255,7 @@ def find_manifest(run_dir: Optional[Path] = None) -> Optional[str]:
             # no validation view was built.
             for name in (VALIDATION_VIEW_DIR, "withheld_test_targets"):
                 found = folder / name / "manifest.json"
-                if found.is_file():
+                if found.is_file() and trusted(found):
                     return str(found)
     return None
 

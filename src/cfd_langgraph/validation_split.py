@@ -550,6 +550,8 @@ def build(
     ``smoke_test(case_dir, scorer_manifest)`` scores the reference result in
     ``case_dir`` against the copy and says whether the scorer produced a number.
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Building the validation split", study_dir)
     p = paths(study_dir)
     if ready(study_dir):
         return load_manifest(str(p["status"]))

@@ -60,14 +60,21 @@ class BackgroundCandidates:
 
     def _save(self) -> None:
         """The jobs on disk, so a restart shows what was in flight. Caller holds _cv."""
+        from cfd_langgraph import case_sandbox
+
         path = self._out_dir / "open_ended_discovery" / "background_candidates.json"
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({
+            text = json.dumps({
                 job_id: {k: v for k, v in job.items() if k != "future"}
                 for job_id, job in self._jobs.items()
-            }, indent=2))
-        except OSError:
+            }, indent=2)
+            if case_sandbox.needed(self._out_dir):
+                # A study script may have left a link on the way.
+                case_sandbox.write_text(case_sandbox.unlinked(path), text)
+            else:
+                path.write_text(text)
+        except (OSError, case_sandbox.Refused):
             pass
 
     def _in_flight(self) -> List[Dict[str, Any]]:
@@ -157,6 +164,11 @@ def build_background_candidate_tools(runner: Dict[str, Any], out_dir: Path, coor
         candidate_dir to score. Builds run as many at a time as the study's
         build_slots allow; the rest wait their turn. Collect the reports with
         oed_wait_for_candidates."""
+        from cfd_langgraph import case_sandbox
+
+        refused = case_sandbox.refusal("The tool oed_launch_candidates", out_dir)
+        if refused:
+            return {"ok": False, "error": refused}
         return jobs.launch(task_descriptions)
 
     def oed_wait_for_candidates(max_wait_s: int = 1800) -> dict:

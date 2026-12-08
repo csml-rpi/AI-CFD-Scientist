@@ -16,7 +16,7 @@ from . import allrun as allrun_mod
 from . import decomposer, parser, rag, review, writer
 from .case_clean import parse_time_dir, remove_stale_time_dirs
 from .openfoam_env import resolve_openfoam_env  # noqa: F401  (re-exported)
-from cfd_langgraph import file_ledger
+from cfd_langgraph import case_sandbox, file_ledger
 from cfd_langgraph.solver_shelf import run_env as case_env
 
 _CASE_FILE_DIRS = ("0", "constant", "system")
@@ -1186,9 +1186,15 @@ def _newest_change(case_dir: Path) -> float:
                 try:
                     latest = max(latest, entry.stat(follow_symlinks=False).st_mtime)
                     if entry.is_dir(follow_symlinks=False):
-                        with os.scandir(entry.path) as inner:
-                            for sub in inner:
-                                latest = max(latest, sub.stat(follow_symlinks=False).st_mtime)
+                        # Opened without following a link: a folder swapped
+                        # for one between the check and the open is not read.
+                        fd = os.open(entry.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        try:
+                            with os.scandir(fd) as inner:
+                                for sub in inner:
+                                    latest = max(latest, sub.stat(follow_symlinks=False).st_mtime)
+                        finally:
+                            os.close(fd)
                 except OSError:
                     continue
     except OSError:
@@ -1196,12 +1202,18 @@ def _newest_change(case_dir: Path) -> float:
     return latest
 
 
-def _top_entry(path: Path, key: str) -> Optional[str]:
+def _top_entry(path: Path, key: str, root: Optional[Path] = None) -> Optional[str]:
     """The value of a ``key value;`` entry of an OpenFOAM dictionary, as written,
-    or None when the file or the entry is not there."""
+    or None when the file or the entry is not there. ``root``: the case folder
+    a sandboxed program may still be writing; the file is then opened without
+    following links (_open_case_file) and read up to 1 MB."""
     try:
-        lines = path.read_text(errors="ignore").splitlines()
-    except OSError:
+        if root is None:
+            lines = path.read_text(errors="ignore").splitlines()
+        else:
+            with _open_case_file(root, path, True) as fh:
+                lines = fh.read(1 << 20).decode(errors="ignore").splitlines()
+    except (OSError, ValueError):
         return None
     for line in lines:
         words = line.replace(";", " ").split()
@@ -1247,7 +1259,8 @@ def _cost_differences(case_dir: Path, seed_dir: Optional[Path]) -> str:
             "file given to the case to be used as it is, can.")
 
 
-def _simulated_progress(case_dir: Path, since: float = 0.0) -> Optional[Tuple[float, float]]:
+def _simulated_progress(case_dir: Path, since: float = 0.0,
+                        safe: bool = False) -> Optional[Tuple[float, float]]:
     """(latest simulated time in the newest solver log, controlDict endTime),
     or None when either is not there to read.
 
@@ -1256,10 +1269,12 @@ def _simulated_progress(case_dir: Path, since: float = 0.0) -> Optional[Tuple[fl
     ran a startup stage with endTime cut to 5e-4 and the real 0.006 kept in
     controlDict.full, so a run 6 h from its end looked on time and ended
     itself after 30 min, uncounted as slow (shelf_demo_hystrath_20261022_1030,
-    case_006)."""
+    case_006). ``safe``: a sandboxed program may still be writing the case,
+    so no link is followed and only regular files are read."""
     system = case_dir / "system"
+    root = case_dir if safe else None
     try:
-        end_entry = _top_entry(system / "controlDict", "endTime")
+        end_entry = _top_entry(system / "controlDict", "endTime", root)
         if end_entry is None:
             return None
         end = float(end_entry)
@@ -1267,21 +1282,21 @@ def _simulated_progress(case_dir: Path, since: float = 0.0) -> Optional[Tuple[fl
         return None
     for copy in system.glob("controlDict.*"):
         try:
-            if copy.stat().st_mtime < since:
+            if _mtime(copy, safe) < since:
                 continue
-            entry = _top_entry(copy, "endTime")
+            entry = _top_entry(copy, "endTime", root)
             if entry is not None:
                 end = max(end, float(entry))
         except (OSError, ValueError):
             continue
-    logs = [q for q in case_dir.glob("log.*") if q.is_file()]
-    if not logs:
-        return None
-    newest = max(logs, key=lambda q: q.stat().st_mtime)
     try:
-        with newest.open("rb") as fh:
-            fh.seek(max(0, newest.stat().st_size - 65536))
-            tail = fh.read().decode(errors="ignore")
+        logs = _case_logs(case_dir, safe)
+        if not logs:
+            return None
+        newest = max(logs, key=lambda q: _mtime(q, safe))
+        with _open_case_file(case_dir, newest, safe) as fh:
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - 65536))
+            tail = fh.read(1 << 20).decode(errors="ignore")
     except OSError:
         return None
     for line in reversed(tail.splitlines()):
@@ -1395,18 +1410,21 @@ def _where_waiting(stack: str, case_dir: Path) -> str:
     return f"{name} line {number} in {func}"
 
 
-def _serial_program_busy(proc: subprocess.Popen) -> bool:
+def _serial_program_busy(proc: subprocess.Popen, tree: bool = False) -> bool:
     """Whether the run is a single program working on its own: no MPI launcher
     in its process group, and a program in it other than a shell or Python
     running on a CPU. Such a run is working, though it writes nothing: a
     DSMC case's dsmcInitialise+ seeded particles for 45 min at full CPU and
     was stopped as stuck (shelf_demo_hystrath_20261022_1030). Ranks that
-    deadlock spin too, so a run with an MPI launcher is not judged this way."""
+    deadlock spin too, so a run with an MPI launcher is not judged this way.
+    ``tree``: judge every process started from ``proc`` instead of its
+    process group (a sandboxed run: bubblewrap starts the case's programs
+    in a session of their own)."""
     try:
         pgid = os.getpgid(proc.pid)
     except OSError:
         return False
-    busy = False
+    table = []
     for stat in Path("/proc").glob("[0-9]*/stat"):
         try:
             text = stat.read_text()
@@ -1416,11 +1434,24 @@ def _serial_program_busy(proc: subprocess.Popen) -> bool:
         # state, ppid, pgrp.
         name = text[text.find("(") + 1:text.rfind(")")]
         fields = text[text.rfind(")") + 2:].split()
-        if len(fields) < 3 or fields[2] != str(pgid):
+        if len(fields) >= 3:
+            table.append((int(stat.parent.name), name, fields))
+    members = {proc.pid}
+    if tree:
+        grew = True
+        while grew:
+            grew = False
+            for pid, _, fields in table:
+                if pid not in members and int(fields[1]) in members:
+                    members.add(pid)
+                    grew = True
+    busy = False
+    for pid, name, fields in table:
+        if (pid not in members) if tree else fields[2] != str(pgid):
             continue
         if name in ("mpirun", "orterun", "mpiexec", "orted", "hydra_pmi_proxy"):
             return False
-        if fields[0] == "R" and name not in ("bash", "sh", "python", "python3", "tee", "timeout"):
+        if fields[0] == "R" and name not in ("bash", "sh", "python", "python3", "tee", "timeout", "bwrap"):
             busy = True
     return busy
 
@@ -1491,7 +1522,7 @@ def _process_stacks(proc: subprocess.Popen, stack_dir: Path, case_dir: Path) -> 
 
 
 def run_script(cmd: List[str], cwd: Path | str, env: Optional[Dict[str, str]],
-               timeout: Optional[float]) -> tuple[int, str, str, bool]:
+               timeout: Optional[float], *, sandbox: Any = True) -> tuple[int, str, str, bool]:
     """Run a case script in its own process group and return (returncode,
     stdout, stderr, timed_out). On a timeout, or if this process is
     interrupted, the whole group is stopped: killing only the script would
@@ -1501,9 +1532,84 @@ def run_script(cmd: List[str], cwd: Path | str, env: Optional[Dict[str, str]],
     ran `bash` as the case's application sat waiting for typed commands for
     1 h 20 min (shelf_demo_dafoam_20261010_1356). A case on a solver's own
     OpenFOAM runs inside that solver's wrapper
-    (cfd_langgraph.solver_shelf.in_runtime)."""
+    (cfd_langgraph.solver_shelf.in_runtime).
+
+    In a study exposed to solver code nobody reviewed (case_sandbox), the
+    script runs in the sandbox owning ``cwd``; ``sandbox`` given as options
+    of case_sandbox.prepare: the caller found it must be sandboxed, and it
+    is, as they say; ``sandbox=False``: the caller sandboxed it."""
+    from cfd_langgraph import case_sandbox, untrusted
     from cfd_langgraph.solver_shelf import in_runtime
 
+    if not sandbox or (not isinstance(sandbox, dict) and not case_sandbox.needed(Path(cwd))):
+        return _run_script(cmd, cwd, env, timeout)
+    if in_runtime(list(cmd), Path(cwd)) != list(cmd):
+        return 126, "", ("\n[harness] Refused: this case runs on its solver's own OpenFOAM (a wrapper), "
+                         "which the sandbox for this study's case programs cannot run yet. "
+                         f"This study is exposed to solver code nobody reviewed ({case_sandbox.reason()})."), False
+    options = dict(sandbox) if isinstance(sandbox, dict) else {}
+    # "running": the folders (relative to cwd) other runs are writing when
+    # this one ends, left to them by the tidying after it.
+    running = options.pop("running", None)
+    try:
+        launch, launch_env, box = case_sandbox.prepare(cmd, Path(cwd), env, **options)
+    except (case_sandbox.Refused, untrusted.Unavailable) as exc:
+        return 126, "", f"\n[harness] Refused: {exc}", False
+    try:
+        returncode, out, err, timed_out = _run_script(cmd, cwd, env, timeout, box=(launch, launch_env, box))
+    finally:
+        removed = case_sandbox.finish(box, skip=running() if callable(running) else ())
+    if removed:
+        err += ("\n[harness] Removed after the run, as the sandbox requires: "
+                + "; ".join(removed[:20]) + (f"; and {len(removed) - 20} more" if len(removed) > 20 else ""))
+    return returncode, out, err, timed_out
+
+
+def _case_logs(case_dir: Path, safe: bool) -> List[Path]:
+    """The case's log.* files; ``safe``: regular files only, links left out."""
+    if not safe:
+        return [q for q in case_dir.glob("log.*") if q.is_file()]
+    return [q for q in case_dir.glob("log.*") if not q.is_symlink() and q.is_file()]
+
+
+def _mtime(path: Path, safe: bool) -> float:
+    return os.lstat(path).st_mtime if safe else path.stat().st_mtime
+
+
+def _open_case_file(case_dir: Path, path: Path, safe: bool):
+    """A case file opened for reading; ``safe``: while a sandboxed program
+    may still be writing the folder, no link followed and only a regular
+    file opened (case_sandbox.open_inside)."""
+    if not safe:
+        return path.open("rb")
+    from cfd_langgraph.case_sandbox import open_inside
+
+    return open_inside(case_dir, path)
+
+
+def _write_case_file(path: Path, text: str) -> None:
+    """Write a file of a case folder; in a study exposed to solver code
+    nobody reviewed, a link in its place is replaced, never written through."""
+    from cfd_langgraph import case_sandbox
+
+    if case_sandbox.needed(Path(path).parent):
+        case_sandbox.write_text(path, text)
+    else:
+        path.write_text(text)
+
+
+def _run_script(cmd: List[str], cwd: Path | str, env: Optional[Dict[str, str]],
+                timeout: Optional[float],
+                box: Optional[Tuple[List[str], Dict[str, str], Dict[str, Any]]] = None
+                ) -> tuple[int, str, str, bool]:
+    """run_script's run; ``box``: the sandbox's command line, environment and
+    token (case_sandbox.prepare) to run ``cmd`` with. A sandboxed run is
+    also stopped when its disk is nearly full or its private /tmp too large
+    (checked every 5 s), and its folder is read without following links."""
+    from cfd_langgraph import case_sandbox
+    from cfd_langgraph.solver_shelf import in_runtime
+
+    safe = box is not None
     # A run that writes nothing for this long is stuck, not slow: a DAFoam
     # script deadlocked between its ranks (rank 0 asleep, three spinning) and
     # would have held its case for the six-hour limit
@@ -1514,13 +1620,15 @@ def run_script(cmd: List[str], cwd: Path | str, env: Optional[Dict[str, str]],
                if cmd and Path(str(cmd[0])).name.startswith("Allrun") else 0.0)
     # Such a script's Python processes can be asked where they wait before
     # it is stopped (stack_hook/sitecustomize.py). Set inside the command,
-    # since a solver's wrapper starts from an empty environment.
-    stack_dir = Path(tempfile.mkdtemp(prefix="cfd_stacks_")) if stall_s > 0 else None
+    # since a solver's wrapper starts from an empty environment. Not in the
+    # sandbox, which sees neither this folder nor the host's process ids.
+    stack_dir = Path(tempfile.mkdtemp(prefix="cfd_stacks_")) if stall_s > 0 and not safe else None
     if stack_dir is not None:
         cmd = ["bash", "-c", 'export PYTHONPATH="$1${PYTHONPATH:+:$PYTHONPATH}" CFD_SCIENTIST_STACK_DIR="$2"; '
                'shift 2; exec "$@"', "with-stacks", str(_STACK_HOOK), str(stack_dir), *cmd]
     started_wall = time.time()
-    proc = subprocess.Popen(in_runtime(cmd, Path(cwd)), cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+    launch, launch_env = (box[0], box[1]) if box is not None else (in_runtime(cmd, Path(cwd)), env)
+    proc = subprocess.Popen(launch, cwd=str(cwd), env=launch_env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=True)
     # A run whose log already shows a crash and that has gone quiet is over:
@@ -1551,30 +1659,40 @@ def run_script(cmd: List[str], cwd: Path | str, env: Optional[Dict[str, str]],
     pace_stage = ""  # the log the samples were read from
     pace_window_s = float(os.environ.get("CFD_SCIENTIST_PACE_WINDOW_S") or 900)
     hopeless = ""
+    poll_s, checked_at = (5.0 if safe else 60.0), time.monotonic()
     try:
         while True:
             try:
-                out, err = proc.communicate(timeout=60)
+                out, err = proc.communicate(timeout=poll_s)
                 return proc.returncode, out or "", err or "", False
             except subprocess.TimeoutExpired:
                 now = time.monotonic()
+                if box is not None:
+                    over = case_sandbox.over_limits(box[2], proc.pid)
+                    if over:
+                        _stop_group(proc)
+                        out, err = proc.communicate()
+                        return -1, out or "", (err or "") + f"\n[harness] Stopped: {over}.", False
+                    if now - checked_at < 60.0 and (deadline is None or now < deadline):
+                        continue
+                    checked_at = now
                 latest = _newest_change(Path(cwd))
                 if latest != mark or (stall_s > 0 and now - changed_at > stall_s / 2
-                                      and _serial_program_busy(proc)):
+                                      and _serial_program_busy(proc, tree=safe)):
                     mark, changed_at = latest, now
                 stalled = stall_s > 0 and now - changed_at > stall_s
                 crashed = (not stalled and crash_quiet_s > 0 and now - changed_at > crash_quiet_s
-                           and _crash_in_logs(Path(cwd)))
+                           and _crash_in_logs(Path(cwd), safe))
                 if stall_s > 0 and deadline is not None and not stalled:
-                    progress = _simulated_progress(Path(cwd), since=started_wall)
+                    progress = _simulated_progress(Path(cwd), since=started_wall, safe=safe)
                     if progress is not None:
                         sim, end = progress
                         # A new stage writes a new log (a balanced restart after
                         # a short startup run): its pace is not the last one's,
                         # which ran on an unbalanced split
                         # (shelf_demo_hystrath_20261022_1030).
-                        logs = [q for q in Path(cwd).glob("log.*") if q.is_file()]
-                        stage = max(logs, key=lambda q: q.stat().st_mtime).name if logs else ""
+                        logs = _case_logs(Path(cwd), safe)
+                        stage = max(logs, key=lambda q: _mtime(q, safe)).name if logs else ""
                         if samples and (sim < samples[-1][1] or stage != pace_stage):
                             samples.clear()  # a new run or stage started in the same case
                         pace_stage = stage
@@ -1675,13 +1793,15 @@ def _startup_notice(line: str) -> bool:
     return "trapping enabled" in line
 
 
-def _crash_in_logs(case_dir: Path) -> str:
-    """The first crash marker in the tail of the case's log files, or ""."""
+def _crash_in_logs(case_dir: Path, safe: bool = False) -> str:
+    """The first crash marker in the tail of the case's log files, or "".
+    ``safe``: a sandboxed program may still be writing the case, so no link
+    is followed and only regular files are read."""
     for log in sorted(case_dir.glob("log.*")):
         try:
-            with log.open("rb") as f:
-                f.seek(max(0, log.stat().st_size - 200_000))
-                tail = f.read().decode("utf-8", errors="ignore")
+            with _open_case_file(case_dir, log, safe) as f:
+                f.seek(max(0, os.fstat(f.fileno()).st_size - 200_000))
+                tail = f.read(1 << 20 if safe else -1).decode("utf-8", errors="ignore")
         except OSError:
             continue
         lines = tail.splitlines()
@@ -1768,7 +1888,7 @@ def _run_seeded_case(
     ledger.before_run(1)
     returncode, out, err, _ = run_script(["./Allrun"], case_dir, allrun_env, remaining)
     allrun_out = out + "\n" + err
-    (case_dir / "Allrun.out").write_text(allrun_out)
+    _write_case_file(case_dir / "Allrun.out", allrun_out)
     ledger.after_run(1)
 
     mesh_errors = mesh_check_errors(case_dir)
@@ -1802,7 +1922,12 @@ def _run_seeded_case(
 def _canonical_dict(path: Path, env: Optional[Dict[str, str]]) -> str:
     """A dictionary file's content in OpenFOAM's own canonical form, from its
     FoamFile header on (the banner above it names the file)."""
-    proc = subprocess.run(["foamDictionary", "-expand", str(path)], env=env, capture_output=True, text=True)
+    from cfd_langgraph import case_sandbox
+
+    # Absolute: a sandboxed reader runs in a folder of its own.
+    where = Path(os.path.abspath(path))
+    proc = case_sandbox.run_reader(["foamDictionary", "-expand", str(where)], env=env, read=[where.parent.parent],
+                                   capture_output=True, text=True)
     if proc.returncode != 0:
         return f"unreadable:{path}"
     start = proc.stdout.find("FoamFile")
@@ -1893,33 +2018,55 @@ def _other_cases_note(case_dir: Path, user_requirement: str, max_files: int = 40
     lines = []
     for other in named:
         folder = case_dir.parent / other
-        if not folder.is_dir():
+        # In a study exposed to solver code nobody reviewed, the other case may
+        # be running now, its program free to swap a file for a link to the
+        # home folder or a pipe: no link is followed and only regular files,
+        # of a bounded size, are read.
+        safe = case_sandbox.needed(folder)
+        if not _is_kind(folder, "dir", safe):
             lines.append(f"{other}: no folder yet ({folder})")
             continue
         # Its own top-level files (results, data, reports) and the fields of
         # its latest time folder; not its inputs, logs or figures.
-        files = [f"{p.name} ({p.stat().st_size} B)" for p in sorted(folder.iterdir())
-                 if p.is_file() and not p.name.startswith(("log.", "Allrun", "."))
+        try:
+            held = _entries(folder, safe)
+        except OSError:
+            lines.append(f"{other}: its folder cannot be listed ({folder})")
+            continue
+        files = [f"{p.name} ({_size(p, safe)} B)" for p in held
+                 if _is_kind(p, "file", safe) and not p.name.startswith(("log.", "Allrun", "."))
                  and p.suffix not in (".foam", ".png", ".pyc")][:max_files]
-        times = sorted((p for p in folder.iterdir() if p.is_dir() and p.name != "0" and _is_number(p.name)),
+        times = sorted((p for p in held
+                        if _is_kind(p, "dir", safe) and p.name != "0" and _is_number(p.name)),
                        key=lambda p: float(p.name))
         if times:
-            fields = sorted(q.name for q in times[-1].iterdir() if q.is_file())
+            try:
+                in_time = _entries(times[-1], safe)
+            except OSError:
+                in_time = []
+            fields = sorted(q.name for q in in_time if _is_kind(q, "file", safe))
             files.append(f"time folder {times[-1].name}/: " + " ".join(fields[:max_files]))
         lines.append(f"{other} ({folder}): " + (", ".join(files) or "no files yet"))
         # How its data files are laid out, so a script reads them by their
         # real keys (_file_view).
         # Its data files, the largest first; not the framework's own records,
         # which sorted first by name and pushed the truth file out.
-        data_files = sorted((p for p in folder.iterdir() if p.is_file() and p.suffix == ".json"
-                             and p.name not in _HARNESS_FILES), key=lambda p: -p.stat().st_size)
+        data_files = sorted((p for p in held if _is_kind(p, "file", safe) and p.suffix == ".json"
+                             and p.name not in _HARNESS_FILES), key=lambda p: -_size(p, safe))
         for rank, data in enumerate(data_files[:3]):
             # The largest, the case's main result, gets room to reach its
             # second level: at 60 lines a truth file's mesh.cell_centres_m (line
             # 65) was left out (shelf_demo_dafoam_20261019_1057, case_006).
             try:
-                outline = _json_outline(json.loads(data.read_text(encoding="utf-8", errors="ignore")),
-                                        max_lines=150 if rank == 0 else 40)
+                if safe:
+                    with _open_case_file(folder, data, True) as handle:
+                        raw = handle.read(_SAFE_READ_BYTES + 1)
+                    if len(raw) > _SAFE_READ_BYTES:
+                        continue
+                    text = raw.decode("utf-8", errors="ignore")
+                else:
+                    text = data.read_text(encoding="utf-8", errors="ignore")
+                outline = _json_outline(json.loads(text), max_lines=150 if rank == 0 else 40)
             except (OSError, ValueError):
                 continue
             lines.append(f"  {other}/{data.name}, its layout:\n" + "\n".join("    " + x for x in outline.splitlines()))
@@ -1927,8 +2074,9 @@ def _other_cases_note(case_dir: Path, user_requirement: str, max_files: int = 40
         # size, network_parity.npz's raw_VoS and raw_chiSA were looked for under
         # guessed keys and the NN case's parity check stopped on "could not
         # identify the raw pairs" (nn_in_solver_demo_20261022_1129, case_006).
-        for arrays in sorted(p for p in folder.iterdir() if p.is_file() and p.suffix in (".npz", ".npy")):
-            layout = _array_layout(arrays)
+        for arrays in sorted(p for p in held
+                             if _is_kind(p, "file", safe) and p.suffix in (".npz", ".npy")):
+            layout = _array_layout(arrays, inside=folder if safe else None)
             if layout:
                 lines.append(f"  {other}/{arrays.name}, its arrays: {layout}")
     if not lines:
@@ -1937,12 +2085,69 @@ def _other_cases_note(case_dir: Path, user_requirement: str, max_files: int = 40
             "results from these files, by these names):\n" + "\n".join(lines))
 
 
-def _array_layout(path: Path, most: int = 40) -> str:
+_SAFE_READ_BYTES = 64 * 1024 * 1024   # the most of one file read from a case a program may still write
+
+
+def _is_kind(path: Path, kind: str, safe: bool) -> bool:
+    """path.is_file() / is_dir() (``kind`` "file" or "dir"); ``safe``: by
+    the entry itself, so a link is neither."""
+    if not safe:
+        return path.is_file() if kind == "file" else path.is_dir()
+    import stat as stat_mod
+
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        return False
+    return stat_mod.S_ISREG(mode) if kind == "file" else stat_mod.S_ISDIR(mode)
+
+
+def _entries(folder: Path, safe: bool) -> List[Path]:
+    """What ``folder`` holds; ``safe``: listed through the folder itself,
+    opened without following a link (a folder swapped for a link to the home
+    folder after it was checked is not listed)."""
+    if not safe:
+        return sorted(folder.iterdir())
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return sorted(folder / name for name in os.listdir(fd))
+    finally:
+        os.close(fd)
+
+
+def _size(path: Path, safe: bool) -> int:
+    try:
+        return (os.lstat(path) if safe else path.stat()).st_size
+    except OSError:
+        return 0
+
+
+def _array_layout(path: Path, most: int = 40, inside: Optional[Path] = None) -> str:
     """The arrays of a .npz or .npy file as "name shape dtype", read from
-    their headers only; empty when the file cannot be read."""
+    their headers only; empty when the file cannot be read. ``inside``: the
+    folder it lies in, opened without following any link (_open_case_file)."""
     import numpy as np
 
     try:
+        if inside is not None:
+            with _open_case_file(inside, path, True) as fh:
+                if path.suffix == ".npy":
+                    version = np.lib.format.read_magic(fh)
+                    read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                                   else np.lib.format.read_array_header_2_0)
+                    shape, _, dtype = read_header(fh)
+                    return f"{tuple(shape)} {dtype}"
+                with np.load(fh, allow_pickle=False) as archive:
+                    names = list(archive.files)
+                    shown = []
+                    for name in names[:most]:
+                        with archive.zip.open(name + ".npy") as member:
+                            version = np.lib.format.read_magic(member)
+                            read_header = (np.lib.format.read_array_header_1_0 if version == (1, 0)
+                                           else np.lib.format.read_array_header_2_0)
+                            shape, _, dtype = read_header(member)
+                        shown.append(f"{name} {tuple(shape)} {dtype}")
+                    return ", ".join(shown) + (f", ... {len(names) - most} more" if len(names) > most else "")
         if path.suffix == ".npy":
             data = np.load(path, mmap_mode="r", allow_pickle=False)
             return f"{tuple(data.shape)} {data.dtype}"
@@ -2731,7 +2936,20 @@ def run_foam_case(
             rel_path = Path(zero_template, *rel_path.parts[1:])
         dest = case_dir / _safe_case_relative_path("", str(rel_path))
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        # A file from a study exposed to solver code nobody reviewed makes
+        # the case (and this study) exposed too, before anything uses it.
+        why = case_sandbox.marked(Path(src))
+        if why:
+            case_sandbox.mark_copy(case_dir, f"it was given {src}: {why}")
+            study = case_sandbox._study(None)
+            if study is not None:
+                case_sandbox.note_source(study, Path(src))
+        if case_sandbox.needed(case_dir, Path(src)):
+            # A study script could have put a link (to a home-folder file)
+            # in its place: copied only as a plain file, links not followed.
+            case_sandbox.copy_file(Path(src), dest)
+        else:
+            shutil.copy2(src, dest)
         given.add(str(rel_path))
         if rel_path.parts[:1] == ("previous_attempts",):
             # An earlier attempt's record is in the case, not a file to write
@@ -3135,7 +3353,7 @@ def run_foam_case(
         returncode, out, err, timed_out = run_script(["./Allrun"], case_dir, allrun_env, max(remaining, 60))
         _reap_case_processes(case_dir)
         allrun_out = out + "\n" + err
-        (case_dir / "Allrun.out").write_text(allrun_out)
+        _write_case_file(case_dir / "Allrun.out", allrun_out)
         ledger.after_run(loop_count)
         if timed_out and TIME_LIMIT_NOTE in err:
             time_up = (f"Run {loop_count} used up the case's time limit ({max_time_limit_s / 3600:g} h) "
@@ -3486,19 +3704,37 @@ def _run_post(case_dir: Path, env: Optional[Dict[str, str]], timeout_s: float) -
     run_env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{run_env.get('PATH', '')}"
     run_env["PYTHONPATH"] = os.pathsep.join(p for p in (str(_SRC_DIR), run_env.get("PYTHONPATH", "")) if p)
     started = time.monotonic()
+    # In a study exposed to solver code nobody reviewed, run as the case's
+    # other programs are (case_sandbox).
+    launch, launch_env, box = ["bash", "Allrun.post"], run_env, None
+    if case_sandbox.needed(case_dir):
+        from cfd_langgraph import untrusted
+
+        try:
+            launch, launch_env, box = case_sandbox.prepare(launch, case_dir, run_env)
+        except (case_sandbox.Refused, untrusted.Unavailable) as exc:
+            why = f"[harness] Refused: {exc}"
+            _write_case_file(case_dir / "log.Allrun.post", why + "\n")
+            return {"ran": False, "returncode": 126, "timed_out": False, "wall_time_s": 0.0,
+                    "log": "log.Allrun.post", "log_tail": why}
     ledger = _CaseLedger(case_dir)
     ledger.before_run(1, "post-processing run")
-    proc = subprocess.Popen(["bash", "Allrun.post"], cwd=str(case_dir), env=run_env,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, start_new_session=True)
     try:
-        out, _ = proc.communicate(timeout=min(float(timeout_s), _POST_TIMEOUT_S))
-        timed_out = False
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
-        timed_out = True
-    (case_dir / "log.Allrun.post").write_text(out or "")
+        proc = subprocess.Popen(launch, cwd=str(case_dir), env=launch_env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, start_new_session=True)
+        try:
+            out, _ = proc.communicate(timeout=min(float(timeout_s), _POST_TIMEOUT_S))
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            out, _ = proc.communicate()
+            timed_out = True
+    finally:
+        removed = case_sandbox.finish(box) if box is not None else []
+    if removed:
+        out = (out or "") + "\n[harness] Removed after the run, as the sandbox requires: " + "; ".join(removed[:20])
+    _write_case_file(case_dir / "log.Allrun.post", out or "")
     ledger.after_run(1, "post-processing run")
     refused = []
     for name, before in kept.items():
@@ -3992,25 +4228,34 @@ def _cells_for_growth(total_ratio: float, cap: float = GROWTH_CAP) -> int:
 
 
 def refine_block_counts(block_mesh_dict: Path, env: Dict[str, str],
-                        budget: float = REFINE_BUDGET, factor: Optional[float] = None) -> Optional[str]:
+                        budget: float = REFINE_BUDGET, factor: Optional[float] = None,
+                        case_dir: Optional[Path] = None) -> Optional[str]:
     """Refine every block of a blockMeshDict uniformly, in code: each direction
     with more than one cell is multiplied by the same factor -- ``factor`` if
     given, else chosen so the total grows by at most ``budget``. Directions with one cell (the empty or
     wedge direction) stay at one, and equal counts stay equal, so blocks that
     share a face still match. Returns None on success, else why it could not."""
-    path = Path(block_mesh_dict)
+    # Absolute: a sandboxed foamDictionary runs in the case folder, where a
+    # path relative to this process's folder names another file.
+    path = Path(os.path.abspath(block_mesh_dict))
     # Expanded into a copy first, then the blocks read from it: asked for
     # "-entry blocks -value -expand" at once, OpenFOAM v1706's foamDictionary
     # prints the whole expanded file, so a hyStrath DSMC level could not be
     # refined in code and was never solved (shelf_demo_hystrath_20261022_1030).
     expanded = path.with_name(f".{path.name}.expanded")
+    # Run as the case's own programs are (case_sandbox): a dictionary can hold
+    # code (#codeStream) that foamDictionary compiles and runs.
+    from cfd_langgraph import case_sandbox
+
+    owner = Path(case_dir) if case_dir is not None else case_sandbox.case_of(path)
     try:
-        expand = subprocess.run(["foamDictionary", "-expand", str(path)], env=env, capture_output=True, text=True)
+        expand = case_sandbox.run(["foamDictionary", "-expand", str(path)], cwd=None, case=owner, env=env,
+                                  capture_output=True, text=True)
         if expand.returncode != 0 or not expand.stdout.strip():
             return f"foamDictionary could not expand {path.name}: {(expand.stderr or '').strip()[-300:]}"
-        expanded.write_text(expand.stdout)
-        read = subprocess.run(["foamDictionary", "-entry", "blocks", "-value", str(expanded)],
-                              env=env, capture_output=True, text=True)
+        _write_case_file(expanded, expand.stdout)
+        read = case_sandbox.run(["foamDictionary", "-entry", "blocks", "-value", str(expanded)], cwd=None,
+                                case=owner, env=env, capture_output=True, text=True)
     finally:
         expanded.unlink(missing_ok=True)
     if read.returncode != 0 or not read.stdout.strip():
@@ -4068,8 +4313,8 @@ def refine_block_counts(block_mesh_dict: Path, env: Dict[str, str],
                 c[k] = str(max(even, need.get(n, 0)))
                 if need.get(n, 0) > even:
                     raised[n] = need[n]
-    write = subprocess.run(["foamDictionary", "-entry", "blocks", "-set", _foam_text(blocks), str(path)],
-                           env=env, capture_output=True, text=True)
+    write = case_sandbox.run(["foamDictionary", "-entry", "blocks", "-set", _foam_text(blocks), str(path)],
+                             cwd=None, case=owner, env=env, capture_output=True, text=True)
     if write.returncode != 0:
         return f"foamDictionary could not write the blocks: {(write.stderr or '').strip()[-300:]}"
     # Said beside them: the counts are now numbers, and the macros the parent
@@ -4152,14 +4397,15 @@ def refine_mesh_from_parent(
     # of a refinement of blockMeshDict: count the parent's blockMesh mesh.
     parent_cells: Optional[int] = None
     if own_allrun and block_mesh_path.is_file():
-        subprocess.run(["bash", "-c", "blockMesh > log.blockMesh 2>&1"],
-                       cwd=str(case_dir), env=allrun_env, capture_output=True, text=True)
+        case_sandbox.run(["bash", "-c", "blockMesh > log.blockMesh 2>&1"],
+                         cwd=case_dir, env=allrun_env, capture_output=True, text=True)
         parent_cells = _n_cells(case_dir)
     # Uniform refinement is arithmetic, so it is done in code: asked for 1.5x,
     # a model wrote 1458x1458 for a 192x192 parent (qwen_retest_20261005/cavity_r13).
     refined_in_code = False
     if uniform and block_mesh_path.is_file():
-        why_not = refine_block_counts(block_mesh_path, allrun_env, budget=refine_budget(base_case_dir))
+        why_not = refine_block_counts(block_mesh_path, allrun_env, budget=refine_budget(base_case_dir),
+                                      case_dir=case_dir)
         refined_in_code = why_not is None
         print(f"[foam] {case_dir.name}: "
               + ("refined every block uniformly in code" if refined_in_code
@@ -4188,9 +4434,9 @@ def refine_mesh_from_parent(
         failed the check is never solved."""
         correction: Optional[str] = None
         for attempt in range(max_mesh_reviews + 1):
-            proc = subprocess.run(
+            proc = case_sandbox.run(
                 ["bash", "-c", "blockMesh > log.blockMesh 2>&1 && checkMesh > log.checkMesh 2>&1"],
-                cwd=str(case_dir), env=allrun_env, capture_output=True, text=True,
+                cwd=case_dir, env=allrun_env, capture_output=True, text=True,
             )
             if proc.returncode != 0 and not model_written:
                 return None  # the solve loop below diagnoses a mesh that does not build
@@ -4241,8 +4487,9 @@ def refine_mesh_from_parent(
         shutil.copy2(parent_bmd, block_mesh_path)
         cells = parent_cells if parent_cells is not None else _n_cells(base_case_dir)
         doubled = cells is not None and cells * 8 <= REFINE_FREE_CELLS
-        why_not = (refine_block_counts(block_mesh_path, allrun_env, factor=2.0) if doubled else
-                   refine_block_counts(block_mesh_path, allrun_env, budget=refine_budget(base_case_dir)))
+        why_not = (refine_block_counts(block_mesh_path, allrun_env, factor=2.0, case_dir=case_dir) if doubled else
+                   refine_block_counts(block_mesh_path, allrun_env, budget=refine_budget(base_case_dir),
+                                       case_dir=case_dir))
         if why_not is None:
             print(f"[foam] {case_dir.name}: no targeted rewrite passed; refined every block "
                   f"uniformly in code instead{' by 2' if doubled else ''}", flush=True)
@@ -4280,7 +4527,7 @@ def refine_mesh_from_parent(
         ledger.before_run(loop_count)
         returncode, out, err, timed_out = run_script(["./Allrun"], case_dir, allrun_env, remaining)
         allrun_out = out + "\n" + err
-        (case_dir / "Allrun.out").write_text(allrun_out)
+        _write_case_file(case_dir / "Allrun.out", allrun_out)
         ledger.after_run(loop_count)
         # Too slow is not broken: stopped for pace or the study's cap on one
         # run, a hyStrath DSMC level was sent to "fix this mesh so it builds and

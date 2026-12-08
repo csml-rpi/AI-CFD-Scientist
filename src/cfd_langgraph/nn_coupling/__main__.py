@@ -122,6 +122,22 @@ def main(argv=None) -> int:
     p.add_argument("--dir", required=True)
     p.set_defaults(run=_coded_entries)
     args = parser.parse_args(argv)
+    # It runs a study's Python (--model-script) and builds and runs its files:
+    # never on the host for a study exposed to solver code nobody reviewed
+    # (cfd_langgraph.case_sandbox), nor on files from one.
+    from cfd_langgraph.case_sandbox import Refused, require_contained
+
+    # Every path it was given, those it will create too (--out, --build-root)
+    # and the OpenFOAM installation whose etc/bashrc it sources (--openfoam):
+    # one inside an exposed study counts by the markers above it.
+    path_args = ("model_script", "card", "sample", "out", "options", "parameters", "definitions", "case",
+                 "build_root", "dir", "openfoam")
+    given = [Path(v) for k, v in vars(args).items() if k in path_args and isinstance(v, str) and v]
+    try:
+        require_contained("The NN-coupling tools", *given)
+    except Refused as exc:
+        print(json.dumps({"ok": False, "problems": [str(exc)]}, indent=2))
+        return 1
     try:
         result = args.run(args)
     except (ValueError, TypeError, RuntimeError, FileNotFoundError, KeyError) as exc:

@@ -267,25 +267,33 @@ _LAST_BATCH_ERROR = ""
 
 
 def _run_python_script_args(script_path: Path, args: List[str], cwd: Path,
-                            timeout_s: int = 600) -> tuple[int, str, str]:
+                            timeout_s: int = 600, read: List[Path] = ()) -> tuple[int, str, str]:
     """``_run_python_script`` with arguments for the script."""
+    from cfd_langgraph import case_sandbox
+
     try:
-        proc = subprocess.run([sys.executable, str(Path(script_path).resolve()), *args], cwd=str(cwd),
-                              capture_output=True, text=True, timeout=timeout_s)
+        proc = case_sandbox.run([sys.executable, str(Path(script_path).resolve()), *args], cwd=Path(cwd),
+                                records=False, ro=list(read), see=case_sandbox.repo_ro(),
+                                capture_output=True, text=True, timeout=timeout_s)
         return proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired as exc:
         return -1, "", f"timed out after {timeout_s}s: {exc}"
 
 
-def _run_python_script(script_path: Path, cwd: Path, timeout_s: int = 600) -> tuple[int, str, str]:
+def _run_python_script(script_path: Path, cwd: Path, timeout_s: int = 600,
+                       read: List[Path] = ()) -> tuple[int, str, str]:
     """Run a generated script. The path is resolved because ``cwd`` is usually
     the script's own directory: a relative path would be resolved against it a
-    second time and doubled, which no file matches."""
+    second time and doubled, which no file matches. In a study exposed to
+    solver code nobody reviewed, it runs in the sandbox (case_sandbox) with
+    ``cwd`` writable and ``read`` (the cases) and the repository readable."""
+    from cfd_langgraph import case_sandbox
+
     script_path = Path(script_path).resolve()
     try:
-        proc = subprocess.run(
+        proc = case_sandbox.run(
             [sys.executable, str(script_path)],
-            cwd=str(cwd),
+            cwd=Path(cwd), records=False, ro=list(read), see=case_sandbox.repo_ro(),
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -522,7 +530,10 @@ def _llm_pyvista_batch_qoi(
         script_path.write_text(cached, encoding="utf-8")
         if out_json.exists():
             out_json.unlink()
-        rc, out, err = _run_python_script_args(script_path, [str(inputs)], cwd=work_dir, timeout_s=900)
+        # The cache counts as an input: a script cached by a study exposed to
+        # solver code nobody reviewed runs sandboxed wherever it is reused.
+        rc, out, err = _run_python_script_args(script_path, [str(inputs)], cwd=work_dir, timeout_s=900,
+                                               read=[*(Path(c) for c in case_strs), Path(script_cache)])
         try:
             qm = _parse(json.loads(out_json.read_text(encoding="utf-8"))) if out_json.is_file() else {}
         except Exception:
@@ -590,14 +601,21 @@ def _llm_pyvista_batch_qoi(
             script_text = "\n".join(lines[1:])
 
         _install_case_loader(work_dir)
-        script_path.write_text(script_text, encoding="utf-8")
+        from cfd_langgraph import case_sandbox
+
+        if case_sandbox.needed(work_dir, *[Path(c) for c in case_strs]):
+            # Never written through a link a sandboxed program left.
+            case_sandbox.write_text(case_sandbox.unlinked(script_path), script_text)
+        else:
+            script_path.write_text(script_text, encoding="utf-8")
         if out_json.exists():
             try:
                 out_json.unlink()
             except Exception:
                 pass
 
-        rc, out, err = _run_python_script(script_path, cwd=work_dir, timeout_s=900)
+        rc, out, err = _run_python_script(script_path, cwd=work_dir, timeout_s=900,
+                                          read=[Path(c) for c in case_strs])
         if rc != 0 or not out_json.is_file():
             last_err = f"rc={rc}\nSTDOUT:\n{out[-4000:]}\nSTDERR:\n{err[-4000:]}"
             last_script = script_text

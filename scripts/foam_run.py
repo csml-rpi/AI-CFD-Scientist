@@ -1389,6 +1389,9 @@ def _llm_precheck_case_files(
 
 
 def main() -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from cfd_langgraph.case_sandbox import require_contained_argv
+    require_contained_argv("Running a case with foam_run")
     bootstrap_paths()
     parser = argparse.ArgumentParser(description="Run full FoamAgent flow for one requirement.")
     parser.add_argument("--requirement", required=True, type=str)

@@ -21,10 +21,11 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from cfd_langgraph.openfoam_version import case_solver, get_profile, run_command
 
@@ -34,24 +35,107 @@ _INPUT_DIRS = ("0", "0.orig", "0.org", "constant", "system")
 _MAX_DICT_BYTES = 2_000_000
 
 
+def _outside_links(top: Path):
+    """A copytree ``ignore`` for a case from a study exposed to solver code
+    nobody reviewed: links that lead out of ``top`` or nowhere, and pipes,
+    sockets and devices, are not copied (a link to a home-folder file would
+    otherwise be read on the host, or copied as the file it names)."""
+    top = Path(top).resolve()
+
+    def ignore(folder: str, names: List[str]) -> List[str]:
+        skipped = []
+        for name in names:
+            path = os.path.join(folder, name)
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError:
+                skipped.append(name)
+                continue
+            if stat.S_ISLNK(mode):
+                real = Path(os.path.realpath(path))
+                if not (real == top or top in real.parents) or not os.path.exists(real):
+                    skipped.append(name)
+            elif not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                skipped.append(name)
+        return skipped
+
+    return ignore
+
+
+def _copy_over(src: str, dst: str) -> str:
+    """shutil.copy2 that replaces a link at ``dst`` instead of writing
+    through it, and never follows one at ``src``."""
+    if os.path.islink(dst):
+        os.unlink(dst)
+    return shutil.copy2(src, dst, follow_symlinks=False)
+
+
 def copy_inputs(case_dir: Path, dest: Path) -> Path:
     """Copy a case's inputs (``0``, ``0.orig``, ``constant``, ``system`` and
-    top-level scripts) to ``dest``; an existing mesh comes with ``constant``."""
+    top-level scripts) to ``dest``; an existing mesh comes with ``constant``.
+    A case from a study exposed to solver code nobody reviewed
+    (cfd_langgraph.case_sandbox), or copied in or into one, is copied
+    without links out of it or special files, and its copy is marked as
+    exposed too: its programs run sandboxed wherever it lies."""
+    from cfd_langgraph import case_sandbox
+
     case_dir, dest = Path(case_dir), Path(dest)
+    try:
+        why = case_sandbox.tainted(case_dir)
+    except OSError as exc:
+        why = f"{case_dir} cannot be read through ({exc})"
+    if not why and case_sandbox.needed(case_dir, dest):
+        why = ("copied in a study exposed to solver code nobody reviewed ("
+               + (case_sandbox.reason() or "its folder is marked") + ")")
+    tainted = bool(why)
+    if tainted:
+        # Written only inside ``dest``: what a crash left there is finished
+        # first, and no link on the way to it or in it (out of it, or
+        # standing for a file) is written through.
+        left = case_sandbox.recover()
+        if left:
+            raise case_sandbox.Refused("folders an earlier sandboxed run wrote could not be made safe: "
+                                       + "; ".join(left)[:1500])
+        dest = case_sandbox.unlinked(dest)
+        if dest.is_dir():
+            try:
+                case_sandbox.tidy(dest.resolve())
+            except case_sandbox.Untidy as exc:
+                raise case_sandbox.Refused(str(exc)) from exc
     dest.mkdir(parents=True, exist_ok=True)
     for name in _INPUT_DIRS:
-        if (case_dir / name).is_dir():
-            shutil.copytree(case_dir / name, dest / name, dirs_exist_ok=True, symlinks=True)
+        src = case_dir / name
+        if tainted:
+            if os.path.isdir(src) and not os.path.islink(src):
+                if os.path.islink(dest / name):
+                    os.unlink(dest / name)
+                shutil.copytree(src, dest / name, dirs_exist_ok=True, symlinks=True,
+                                ignore=_outside_links(case_dir), copy_function=_copy_over)
+        elif src.is_dir():
+            shutil.copytree(src, dest / name, dirs_exist_ok=True, symlinks=True)
     for p in case_dir.iterdir():
-        if p.is_file() and (p.name.startswith("All") or p.suffix in (".sh", ".md", ".txt")):
+        if not (p.name.startswith("All") or p.suffix in (".sh", ".md", ".txt")):
+            continue
+        if tainted:
+            if stat.S_ISREG(os.lstat(p).st_mode):
+                _copy_over(str(p), str(dest / p.name))
+        elif p.is_file():
             shutil.copy2(p, dest / p.name)
+    if tainted:
+        case_sandbox.mark_copy(dest, f"a copy of {case_dir}: {why}")
     return dest
 
 
-def _run(cmd: str, cwd: Path, env: Dict[str, str], timeout: int) -> Dict[str, Any]:
+def _run(cmd: str, cwd: Path, env: Dict[str, str], timeout: int, ro: Sequence[Path] = ()) -> Dict[str, Any]:
+    """``cmd`` run by bash in the case copy ``cwd``; in a study exposed to
+    solver code nobody reviewed (or when ``cwd`` or one of the folders it
+    reads, ``ro``, comes from one), in the sandbox of that copy
+    (case_sandbox), ``ro`` readable inside."""
+    from cfd_langgraph import case_sandbox
+
     try:
-        proc = subprocess.run(["bash", "-c", cmd], cwd=str(cwd), env=env, capture_output=True,
-                              text=True, timeout=timeout)
+        proc = case_sandbox.run(["bash", "-c", cmd], cwd=cwd, env=env, capture_output=True,
+                                text=True, timeout=timeout, ro=list(ro))
         return {"rc": proc.returncode, "out": proc.stdout[-4000:], "err": proc.stderr[-4000:]}
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout if isinstance(exc.stdout, str) else ""
@@ -242,12 +326,26 @@ def check_case(case_dir: Path, *, openfoam_path: str = "", steps: int = 3, timeo
             return result
     with tempfile.TemporaryDirectory(prefix="case_check_") as td:
         work = copy_inputs(case_dir, Path(td) / "case")
+        # The copy keeps only the case's inputs: a case from a study exposed
+        # to solver code nobody reviewed marks it, so its programs (_run) run
+        # sandboxed here too.
+        from cfd_langgraph import case_sandbox
+
+        for origin in (Path(case_dir), Path(built_from) if built_from else None):
+            if origin is not None:
+                case_sandbox.carry_mark(origin, work)
+        # What its programs read besides the copy, readable in the sandbox
+        # (and making them sandboxed when one comes from an exposed study):
+        # the source case (a mesh linked inside its own folder) and the
+        # solver folders put first on the search paths.
+        inputs = [Path(case_dir)] + [Path(p) for p in f"{extra_path}:{extra_lib}".split(":")
+                                     if p and os.path.isdir(p)]
         for initial in ("0.orig", "0.org"):
             if not (work / "0").is_dir() and (work / initial).is_dir():
                 shutil.copytree(work / initial, work / "0")
 
         for p in _dictionaries(work):
-            r = _run(f'foamDictionary "{p}" > /dev/null', work, env, 120)
+            r = _run(f'foamDictionary "{p}" > /dev/null', work, env, 120, inputs)
             if r["rc"] != 0:
                 result["problems"].append(f"{p.relative_to(work)}: {_first_error(r['err'] + r['out'])}")
         if result["problems"]:
@@ -260,7 +358,7 @@ def check_case(case_dir: Path, *, openfoam_path: str = "", steps: int = 3, timeo
         if not command:
             result.update(stage="solver", problems=["system/controlDict names no application or solver"])
             return result
-        _shorten(work, env, steps)
+        _shorten(work, env, steps, inputs)
 
         mesh = work / "constant" / "polyMesh"
         has_mesh = (mesh / "points").exists() or (mesh / "points.gz").exists()
@@ -273,22 +371,22 @@ def check_case(case_dir: Path, *, openfoam_path: str = "", steps: int = 3, timeo
                     "the case has no mesh and no Allrun to build one with; it cannot be tried"],
                     unverifiable=True)
                 return result
-            r = _run("chmod +x Allrun && ./Allrun > log.Allrun 2>&1", work, env, timeout)
+            r = _run("chmod +x Allrun && ./Allrun > log.Allrun 2>&1", work, env, timeout, inputs)
             return _judge_logs(work, r, result, command)
         if not has_mesh:
-            r = _run("blockMesh > log.blockMesh 2>&1", work, env, timeout)
+            r = _run("blockMesh > log.blockMesh 2>&1", work, env, timeout, inputs)
             if r["rc"] != 0:
                 log = (work / "log.blockMesh").read_text(errors="replace")
                 result.update(stage="mesh", problems=[f"blockMesh: {_first_error(log)}"])
                 return result
-        r = _run("checkMesh > log.checkMesh 2>&1", work, env, timeout)
+        r = _run("checkMesh > log.checkMesh 2>&1", work, env, timeout, inputs)
         mesh_log = (work / "log.checkMesh").read_text(errors="replace")
         if r["rc"] != 0:
             result.update(stage="mesh", problems=[f"checkMesh: {_first_error(mesh_log)}"])
             return result
         result["mesh_ok"] = "Mesh OK" in mesh_log
 
-        r = _run(f"{command} > log.solver 2>&1", work, env, timeout)
+        r = _run(f"{command} > log.solver 2>&1", work, env, timeout, inputs)
         log = (work / "log.solver").read_text(errors="replace")
         result["warnings"] = _warnings(log)
         if r["rc"] == -9 and "Time = " in log and "FOAM FATAL" not in log:
@@ -301,17 +399,17 @@ def check_case(case_dir: Path, *, openfoam_path: str = "", steps: int = 3, timeo
     return result
 
 
-def _shorten(work: Path, env: Dict[str, str], steps: int) -> None:
+def _shorten(work: Path, env: Dict[str, str], steps: int, ro: Sequence[Path] = ()) -> None:
     """Stop the case ``steps`` time steps after it starts, and write nothing."""
-    start = _run("foamDictionary -entry startTime -value system/controlDict", work, env, 60)["out"].strip()
-    delta = _run("foamDictionary -entry deltaT -value system/controlDict", work, env, 60)["out"].strip()
+    start = _run("foamDictionary -entry startTime -value system/controlDict", work, env, 60, ro)["out"].strip()
+    delta = _run("foamDictionary -entry deltaT -value system/controlDict", work, env, 60, ro)["out"].strip()
     try:
         end = float(start or 0) + steps * float(delta or 1)
     except ValueError:
         end = float(steps)
     _run(f"foamDictionary -entry endTime -set {end:g} system/controlDict && "
          f"foamDictionary -entry writeControl -set timeStep system/controlDict && "
-         f"foamDictionary -entry writeInterval -set {steps * 1000} system/controlDict", work, env, 60)
+         f"foamDictionary -entry writeInterval -set {steps * 1000} system/controlDict", work, env, 60, ro)
 
 
 def _warnings(log: str) -> List[str]:

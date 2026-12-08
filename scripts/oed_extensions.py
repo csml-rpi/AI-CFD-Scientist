@@ -1651,6 +1651,8 @@ def _comparator_supports_flag(comparator: Path, flag: str, timeout_s: int = 10) 
     """Probe `--help` to detect support for one flag. Comparators shipped by a
     starter are hand-written and predate any of these conventions, so every
     flag is offered rather than assumed."""
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running a metric comparator", comparator)
     try:
         res = subprocess.run(
             [sys.executable, str(comparator), "--help"],
@@ -1685,6 +1687,8 @@ def _run_comparator_with_optional_baseline_time(
     names a manifest whose files are mounted over the originals while it runs:
     the validation copy a study's search is scored on
     (cfd_langgraph.validation_split)."""
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running a metric comparator", comparator, case_dir)
     env = {**_os.environ, **extra_env} if extra_env else None
     if scorer_view:
         _src = str(Path(__file__).resolve().parent.parent / "src")
@@ -2172,6 +2176,8 @@ def _run_verifier_script_sandboxed(code: str, timeout_s: int = _VERIFIER_SCRIPT_
     network access (best-effort: rely on script-time-only allowlist). Returns
     (stdout, stderr, returncode). On exception returns ("", str(exc), -1).
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running a verifier script")
     import tempfile, os
     try:
         with tempfile.TemporaryDirectory(prefix="oed_verifier_") as td:

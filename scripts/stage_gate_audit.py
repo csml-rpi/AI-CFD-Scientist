@@ -121,15 +121,34 @@ _TEX_COMMENT = re.compile(r"(?<!\\)((?:\\\\)*)%[^\n]*(?:\n[ \t]*)?")
 _TEX_INPUT = re.compile(r"(?<!\\)(?:\\\\)*(\\(?:input|include)\s*\{)")
 
 
-def _tex_text(tex: Path, depth: int = 0, as_compiled: bool = False) -> str:
+def _framework():
+    """This repository's cfd_langgraph, ahead of any other installed copy."""
+    src = str(Path(__file__).resolve().parent.parent / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import cfd_langgraph.case_sandbox as case_sandbox
+    import cfd_langgraph.paper_utils as paper_utils
+
+    return case_sandbox, paper_utils
+
+
+def _tex_text(tex: Path, depth: int = 0, as_compiled: bool = False, files: Any = None) -> str:
     """The LaTeX source with every \\input{...} and \\include{...} replaced by
     the file it names (relative to the file it is in; .tex added when the name
     has no suffix). A manager rewrote main.tex as one \\input of
     sections/body.tex, and every check that reads main.tex saw one line
     (nn_in_solver_demo_20261022_1129). ``as_compiled``: comments go first in
     each file, so a commented-out \\input reads nothing, and \\input {name}
-    is read as LaTeX reads it."""
-    text = Path(tex).read_text(errors="replace")
+    is read as LaTeX reads it. Which files may be read in, and how:
+    paper_utils.TexFiles (in a study exposed to solver code nobody reviewed,
+    only the paper's own, without following a link)."""
+    files = files or _framework()[1].TexFiles(tex)
+    try:
+        text = files.read(tex)
+    except OSError:
+        if files.root is None:
+            raise
+        return ""
     if as_compiled:
         text = _TEX_COMMENT.sub(r"\1", text)
     if depth >= 5:
@@ -156,7 +175,8 @@ def _tex_text(tex: Path, depth: int = 0, as_compiled: bool = False) -> str:
         if not target.suffix:
             target = target.with_suffix(".tex")
         out.append(text[pos:start])
-        out.append(_tex_text(target, depth + 1, as_compiled) if target.is_file() else text[start:end + 1])
+        out.append(_tex_text(target, depth + 1, as_compiled, files) if files.allowed(target)
+                   else text[start:end + 1])
         pos = end + 1
 
 
@@ -914,11 +934,26 @@ def _reconcile_state_json(out_dir: Path, route: int,
     return None
 
 
+def _pdf_tool(cmd: List[str], pdf: Path, timeout: int) -> bytes:
+    """A PDF tool's output (pdfinfo, pdftotext); in a study exposed to solver
+    code nobody reviewed, run in the sandbox with only the PDF's folder
+    readable (the PDF was built from files its programs wrote). Raises on
+    failure, as subprocess.check_output does."""
+    import subprocess
+
+    case_sandbox = _framework()[0]
+    if not case_sandbox.needed(Path(pdf).resolve().parent):
+        return subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=timeout)
+    proc = case_sandbox.run_reader(cmd, read=[Path(pdf).resolve().parent], capture_output=True, timeout=timeout)
+    if proc.returncode != 0:
+        raise subprocess.CalledProcessError(proc.returncode, cmd)
+    return proc.stdout
+
+
 def _pdf_page_count(pdf: Path) -> int:
     """Use pdfinfo to count pages. Returns -1 if pdfinfo unavailable or fails."""
-    import subprocess
     try:
-        out = subprocess.check_output(["pdfinfo", str(pdf)], stderr=subprocess.DEVNULL, timeout=10).decode()
+        out = _pdf_tool(["pdfinfo", str(Path(pdf).resolve())], pdf, 10).decode()
         for line in out.splitlines():
             if line.startswith("Pages:"):
                 return int(line.split(":", 1)[1].strip())
@@ -929,11 +964,8 @@ def _pdf_page_count(pdf: Path) -> int:
 
 def _pdf_word_count(pdf: Path) -> int:
     """Use pdftotext to count words in the PDF body. Returns -1 if unavailable."""
-    import subprocess
     try:
-        text = subprocess.check_output(
-            ["pdftotext", str(pdf), "-"], stderr=subprocess.DEVNULL, timeout=15
-        ).decode("utf-8", errors="replace")
+        text = _pdf_tool(["pdftotext", str(Path(pdf).resolve()), "-"], pdf, 15).decode("utf-8", errors="replace")
         return len(re.findall(r"\b\w+\b", text))
     except Exception:
         return -1

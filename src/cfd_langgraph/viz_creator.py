@@ -69,10 +69,16 @@ def _with_harness_paths(script_text: str) -> str:
 
 
 def _run_script(script_path: Path, cwd: Path, args: Optional[List[str]] = None) -> tuple[int, str, str]:
+    """Run a figure script in the case folder ``cwd``; in a study exposed to
+    solver code nobody reviewed, in that case's sandbox with the script's own
+    folder writable too (case_sandbox)."""
+    from cfd_langgraph import case_sandbox
+
     try:
-        proc = subprocess.run(
+        proc = case_sandbox.run(
             [sys.executable, str(script_path), *(args or [])],
-            cwd=str(cwd),
+            cwd=cwd,
+            rw=[Path(script_path).parent],
             capture_output=True,
             text=True,
             timeout=600,
