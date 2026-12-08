@@ -321,6 +321,7 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
     commands then run in that folder, after whatever the earlier job left.
     after: the id of a job this one waits for, to chain long runs past the
     wall-clock limit (use with rerun_of so both run in the same folder)."""
+    from cfd_langgraph.case_sandbox import Refused, require_contained
     cfg = HpcConfig.from_env()
     case_dir = Path(case_dir)
     # A solver the agent added is built and tested on this machine only, and
@@ -332,6 +333,12 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         return {"ok": False, "error": f"this case or its commands use, or may use, {', '.join(added)}: a solver "
                                       "added and tested by the agent on this machine; such a case runs here, "
                                       "not on Perlmutter"}
+    # Nor does any case of a study exposed to solver code nobody reviewed: its
+    # files would run there outside the sandbox they run in here.
+    try:
+        require_contained("Perlmutter submission", out_dir, case_dir)
+    except Refused as exc:
+        return {"ok": False, "error": str(exc)}
     if qos not in QOS:
         return {"ok": False, "error": f"qos must be one of {QOS}"}
     walltime_s = parse_walltime(time_limit)
@@ -472,6 +479,11 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
     """Copy the job's results back into the local case folder.
     what: light (logs, postProcessing, Slurm output), latest (light plus the
     last time folder) or all (everything except processor* folders)."""
+    from cfd_langgraph.case_sandbox import Refused, require_contained
+    try:
+        require_contained("Bringing Perlmutter results into the study", out_dir)
+    except Refused as exc:
+        return {"ok": False, "error": str(exc)}
     if what not in FETCH:
         return {"ok": False, "error": f"what must be one of {sorted(FETCH)}"}
     jobs, rec = _job_record(out_dir, job_id)

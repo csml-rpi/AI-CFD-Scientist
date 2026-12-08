@@ -156,9 +156,22 @@ def translate(*, source: Path, dest: Path, output: Path, openfoam_path: str, mod
     # which holds only its inputs.
     paths = {"extra_path": extra_path, "extra_lib": extra_lib, "built_from": str(source)}
     result: Dict[str, Any] = {"source": str(source), "case": str(dest), "version": profile.get("label")}
+    # A starter from a study exposed to solver code nobody reviewed exposes
+    # this one: its files run only in the sandbox from here on, and this
+    # translation's shell is the strict one (code_mod_agentic.strict_shell).
+    from cfd_langgraph import case_sandbox
+
+    study = case_sandbox._study(None)
+    if study is not None:
+        case_sandbox.note_source(study, source)
     first = check_case(source, openfoam_path=target, **paths)
     result["initial_check"] = first
     copy_inputs(source, dest)
+    # A solver folder put first on the search paths from an exposed study
+    # (or shelf) exposes the copy too: its shell is then the strict one.
+    for folder in f"{extra_path}:{extra_lib}".split(":"):
+        if folder and os.path.isdir(folder):
+            case_sandbox.carry_mark(Path(folder), dest)
     if first.get("ok"):
         result.update(status="aligned", check=first)
         _write(output, result)
@@ -250,7 +263,9 @@ def main() -> int:
         return 0 if verdict.get("ok") else 1
     if not a.out or not a.output:
         ap.error("--out and --output are required unless --check")
-    res = translate(source=case, dest=Path(a.out).resolve(), output=Path(a.output).resolve(),
+    # The copy's path as given, not followed: a link a crash left on the way
+    # to it is found (and refused) after recovery (copy_inputs).
+    res = translate(source=case, dest=Path(os.path.abspath(a.out)), output=Path(os.path.abspath(a.output)),
                     openfoam_path=a.openfoam, model=a.model, timeout_s=a.timeout, max_turns=a.max_turns,
                     extra_path=a.extra_path, extra_lib=a.extra_lib)
     print(json.dumps({k: res.get(k) for k in ("status", "case", "version")}, indent=2))

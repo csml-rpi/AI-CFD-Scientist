@@ -905,6 +905,19 @@ class AnalysisAgent:
             f"[Analysis] cross_experiment: generating & running Python script (max {max_retries} attempts) -> {script_path}",
             flush=True,
         )
+        # Its script would run on the host: refused once, before any is
+        # written, in a study exposed to code nobody reviewed or on cases from
+        # one (its inputs count as much as its folder).
+        from cfd_langgraph.case_sandbox import Refused, require_contained
+
+        try:
+            require_contained("The cross-experiment analysis script", out_dir,
+                              *[Path(str(e[k])) for e in experiments if isinstance(e, dict)
+                                for k in ("sim_dir", "foam_output_dir", "case_dir") if e.get(k)])
+        except Refused as exc:
+            print(f"[Analysis] cross_experiment: {exc}", flush=True)
+            return {"ok": False, "needs_processing": True, "objectives": objectives, "rationale": rationale,
+                    "script_path": None, "report_path": None, "images": [], "attempts": 0, "error": str(exc)}
         for attempt in range(1, max_retries + 1):
             if verbose:
                 print(f"[Analysis] cross_experiment: attempt {attempt}/{max_retries} (LLM script + execute)", flush=True)

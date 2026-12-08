@@ -31,6 +31,17 @@ def resolve_openfoam_env(openfoam_path: str) -> Dict[str, str]:
     base = os.environ.copy()
     if not openfoam_path:
         return base
+    # An installation inside a study exposed to code nobody reviewed (or a
+    # copy of one) is never sourced here, outside the sandbox: its
+    # etc/bashrc is a program that study could have written.
+    from pathlib import Path
+
+    from cfd_langgraph.case_sandbox import marked
+
+    why = marked(Path(openfoam_path))
+    if why:
+        print(f"[openfoam] not sourcing {openfoam_path}/etc/bashrc outside the sandbox: {why}", flush=True)
+        return base
     try:
         proc = subprocess.run(
             ["bash", "-c", f"source {openfoam_path}/etc/bashrc 2>/dev/null && env -0"],

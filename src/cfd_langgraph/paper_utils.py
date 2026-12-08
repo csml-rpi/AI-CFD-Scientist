@@ -2,16 +2,71 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 
-def expand_tex_inputs(tex: Path, depth: int = 0) -> str:
+_TEX_BYTES = 16 * 1024 * 1024   # the most of one LaTeX file read in an exposed study
+
+
+class TexFiles:
+    """Which LaTeX files a paper's reader may take in through \\input and
+    \\include, and how it reads them. In a study exposed to solver code
+    nobody reviewed (cfd_langgraph.case_sandbox), a program there could
+    write \\input{<a home-folder file>} into the paper, for the text to be
+    read on the host and sent on to a reviewer: there only files in the
+    paper's folder (with the study folder above it, when it is one) are
+    read, each opened without following a link. Elsewhere, any file, as
+    LaTeX would."""
+
+    def __init__(self, tex: Path):
+        from cfd_langgraph import case_sandbox
+
+        folder = Path(os.path.abspath(tex)).parent
+        self.root: Optional[Path] = None
+        if case_sandbox.needed(folder):
+            root = folder.resolve()
+            if any(os.path.lexists(root.parent / n) for n in (case_sandbox.MARKER, "state.json",
+                                                               "user_prompt.txt")):
+                root = root.parent
+            self.root = root
+
+    def _real(self, path: Path) -> Optional[Path]:
+        real = Path(os.path.realpath(path))
+        return real if self.root is not None and self.root in real.parents else None
+
+    def allowed(self, path: Path) -> bool:
+        if self.root is None:
+            return Path(path).is_file()
+        real = self._real(path)
+        return real is not None and real.is_file()
+
+    def read(self, path: Path) -> str:
+        if self.root is None:
+            return Path(path).read_text(errors="replace")
+        from cfd_langgraph.case_sandbox import open_inside
+
+        real = self._real(path)
+        if real is None:
+            raise PermissionError(f"{path} lies outside {self.root}, the paper's folder")
+        with open_inside(self.root, real) as handle:
+            return handle.read(_TEX_BYTES).decode("utf-8", errors="replace")
+
+
+def expand_tex_inputs(tex: Path, depth: int = 0, files: Optional[TexFiles] = None) -> str:
     """The LaTeX source with every \\input{...} and \\include{...} replaced by
     the file it names (relative to the file it is in; .tex added when the name
-    has no suffix), so a paper split over files reads as one."""
-    text = Path(tex).read_text(errors="replace")
+    has no suffix), so a paper split over files reads as one. Which files may
+    be read in: TexFiles."""
+    files = files or TexFiles(tex)
+    try:
+        text = files.read(tex)
+    except OSError:
+        if files.root is None:
+            raise
+        return ""
     if depth >= 5:
         return text
     out = []
@@ -31,7 +86,7 @@ def expand_tex_inputs(tex: Path, depth: int = 0) -> str:
         if not target.suffix:
             target = target.with_suffix(".tex")
         out.append(text[pos:start])
-        out.append(expand_tex_inputs(target, depth + 1) if target.is_file() else text[start:end + 1])
+        out.append(expand_tex_inputs(target, depth + 1, files) if files.allowed(target) else text[start:end + 1])
         pos = end + 1
 
 
@@ -83,6 +138,28 @@ def _tex_search_env(paper_dir: Path) -> dict:
     # Leading "." keeps the working folder first; the trailing ":" keeps TeX's defaults.
     env["TEXINPUTS"] = ".:" + ":".join(dirs) + ":" + env.get("TEXINPUTS", "")
     return env
+
+
+def _tex_trees() -> list:
+    """The TeX folders outside /usr that pdflatex reads (its formats in
+    TEXMFSYSVAR, its configuration in TEXMFSYSCONFIG, TEXMFLOCAL), for a
+    sandbox that otherwise holds only /usr; never one in the home folder."""
+    import os
+
+    home = Path.home().resolve()
+    found = []
+    for var in ("TEXMFSYSVAR", "TEXMFSYSCONFIG", "TEXMFLOCAL"):
+        try:
+            value = subprocess.run(["kpsewhich", "-var-value", var], capture_output=True, text=True,
+                                   timeout=30).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for part in value.split(os.pathsep):
+            folder = Path(part.lstrip("!")).resolve() if part.strip("!") else None
+            if folder is not None and folder.is_dir() and folder != home and home not in folder.parents \
+                    and folder not in home.parents and folder not in found:
+                found.append(folder)
+    return found
 
 
 def _graphics_found(tex_path: Path, cwd: Path) -> int:
@@ -151,20 +228,36 @@ def compile_tex_to_pdf(
         tex_arg,
     ]
 
+    # A paper of a study exposed to solver code nobody reviewed may load what
+    # a case's program left (a .sty beside a figure): pdflatex runs in the
+    # sandbox of case_sandbox there, from the paper's folder, the only one it
+    # may write, with no shell escape.
+    from cfd_langgraph import case_sandbox
+
+    boxed = case_sandbox.needed(out_dir, tex_path)
+    tex_env = _tex_search_env(out_dir)
     err_parts: list[str] = []
     for _ in range(runs):
         # pdflatex echoes the source's bytes in its own encoding: a curly
         # apostrophe came back as 0xed, and decoding strictly ended a 52-min
         # paper run (shelf_demo_olaflow_20261011_1242).
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=600,
-            env=_tex_search_env(out_dir),
-        )
+        if boxed:
+            proc = case_sandbox.run(
+                ["env", f"TEXINPUTS={tex_env['TEXINPUTS']}", "pdflatex", "-no-shell-escape",
+                 *cmd[1:-1], tex_path.name],
+                cwd=out_dir, case=out_dir, records=False, ro=_tex_trees(), env=tex_env,
+                capture_output=True, text=True, errors="replace", timeout=600,
+            )
+        else:
+            proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=600,
+                env=tex_env,
+            )
         if proc.returncode != 0:
             # pdflatex usually puts error details in stdout (log); include both for reviewer
             err_parts.append(proc.stdout or "")

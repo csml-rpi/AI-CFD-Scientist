@@ -385,12 +385,95 @@ Some machines reach the model but not the internet: a cluster node behind a fire
   wrote has its own sentence; see [No internet](#no-internet).) The paper reviewer is told to
   keep that sentence, and the final audit fails a paper without it (check H36).
 
+### Study cases run in a sandbox
+
+An added solver runs inside the study's cases, and it can leave files there that run later.
+So once a study may have met such code, every program the framework runs on the study's
+files runs inside bubblewrap, or is refused.
+
+**When.** A study is *exposed* when any one of these holds. It then stays exposed.
+
+- The shelf holds a solver the agent downloaded or wrote. This holds even with the setting
+  off, since a case could still run that solver by its full path.
+- The study's `shelf_record.json` lists a download, a written solver or a case that used one.
+- The study took its starter case from an exposed study.
+- The study folder holds `untrusted_cases.json`, the mark this feature leaves.
+
+A study on a machine whose shelf holds no agent code runs exactly as before.
+
+**What runs inside.**
+
+- every case's `Allrun` and `Allrun.extend`, and `Allrun.post`;
+- blockMesh, checkMesh and foamDictionary on case files;
+- the starter check;
+- the figure scripts, the mesh gate's measurement scripts and the paper's figure script;
+- the manager's `run_python`;
+- pdflatex, when it builds the paper (with no shell escape), and the audit's PDF tools;
+- every command of the agent that ports starter cases, on an exposed study's files.
+
+The manager's read tools (`read_text_file`, `directory_tree`, `grep_files`) read only plain
+files in an exposed study. They do not follow a link out of it, except to the starter or the
+shelf; `grep_files` itself runs in the sandbox there.
+
+A `run_python` script in an exposed study sees the folders that hold cases (`cases/`,
+`mesh_gate/`, the ported starter) read-only. A case does not start where such a script could
+write until the script ends.
+
+Such a script also runs alone. It waits until no other manager step is running, and the other
+steps wait while it runs. Only the tools that read files and write nothing skip this wait. A
+script that has waited for its whole time limit is not run, and the manager is told to run it
+after the other steps have finished.
+
+**Copies and papers.** A case copied from or within an exposed study is copied without links
+that lead out of it or special files, and the copy is marked too. A paper in an exposed study takes in
+(`\input`, `\include`) only its own files.
+
+**What a program inside sees.**
+
+- **Writes:** only the folder it works on: a case, plus its own folder for a figure script.
+  The framework's records in that folder stay read-only.
+- **Reads:** the system, OpenFOAM, the shelf, Python, this repository's code and the study.
+  Not your home folder.
+- **Environment:** OpenFOAM's own settings and a short list of others. Your API keys and the
+  rest of your environment stay out.
+- No network and a private `/tmp`. Nothing it starts outlives the run.
+- MPI runs (`mpirun -np 4`, say) work as usual.
+
+**After each run.** The folder is cleaned:
+- links that lead out of it, lead nowhere, point at a record or stand in for one are removed;
+- pipes and other special files are removed;
+- a record that a `run_python` script created is removed;
+- you get read and write back on every file.
+
+Every folder a sandboxed program could write is marked, so whatever runs there later is
+sandboxed too. If the framework stops in the middle of a run, things are put back when the
+study starts or resumes, and before a case's records are read.
+
+**Refused in an exposed study.** These run study files outside any sandbox, so in an exposed
+study they say why and do nothing:
+- open-ended discovery and the OED tools, including background candidates;
+- the surrogate and implementation tools;
+- network coupling (`nn_*`);
+- Perlmutter submit and fetch.
+
+The paper's reference check is skipped in an exposed study. A script that would source an
+OpenFOAM installation from an exposed study on the host is refused.
+
+**What you need.** Bubblewrap. Without it the step is refused, never run unsandboxed. A
+solver compiled into your home folder (`~/OpenFOAM`) is not visible inside; put it on the
+shelf instead.
+
 ### Remaining risk
 
-- **In a study case, the solver runs outside the sandbox.** A case that names it runs it as
-  you, like any other solver. Harmful code in it could then read your files or use the network.
-- **A starter case's own scripts run outside the sandbox.** Its `Allrun` runs as you when the
-  starter is checked, like a study case's, with any change the porting agent made to it.
+- **The numbers can still be wrong.** The sandbox protects your machine and the study's
+  records. It cannot make an untrusted solver's results right.
+- **Some steps still run as you.** The framework's own Python reads the study's files (logs,
+  JSON, arrays) outside the sandbox. It does not run them, but a bug in a reader could still
+  be used. The model's own shells (Codex or Claude Code) follow their own sandbox settings.
+- **One shelf, every study.** Once the shelf holds agent code, every study that uses that
+  shelf is exposed.
+- **One process per study.** A `run_python` script runs alone only within one framework
+  process. Two processes working on the same study at once are not kept apart.
 - **Checks can be weak.** Passing shows that the solver reproduces a few known answers. It does
   not show that it is right for your problem.
 - **A written solver is the agent's own code.** It is not the published project, even when it

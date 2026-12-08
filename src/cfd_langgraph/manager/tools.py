@@ -34,7 +34,7 @@ from cfd_langgraph.starter_cases import (
     top_level_cases,
     seed_dir_tag,
 )
-from cfd_langgraph import file_ledger, foam_native
+from cfd_langgraph import case_sandbox, file_ledger, foam_native
 from cfd_langgraph.foam_native.openfoam_env import resolve_openfoam_env  # noqa: F401
 from cfd_langgraph.solver_shelf import run_env as case_env
 
@@ -111,6 +111,56 @@ def _protected_files(out_dir: Path) -> List[Path]:
             path = Path(root) / name
             if _is_protected_artifact(path, (rel / name).parts):
                 found.append(path)
+    return found
+
+
+def _plain_file(path: Path) -> bool:
+    """A regular file itself: not a link, a pipe or a device."""
+    import stat as stat_mod
+
+    try:
+        return stat_mod.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _case_records(out_dir: Path, running: Optional[List[Path]] = None) -> List[Path]:
+    """The records the framework writes into case folders
+    (case_sandbox.RECORDS) under ``out_dir``, without descending into solver
+    output or into ``running``, the folders a run is writing. For a study
+    exposed to solver code nobody reviewed, whose scripts run sandboxed."""
+    names = {n.lower() for n in case_sandbox.RECORDS}
+    skip = {Path(r) for r in running or []}
+    found: List[Path] = []
+    for root, dirs, files in os.walk(out_dir):
+        here = Path(root)
+        dirs[:] = [d for d in dirs
+                   if not d.startswith("processor") and not d.replace(".", "", 1).replace("e-", "", 1).isdigit()
+                   and Path(os.path.abspath(here / d)) not in skip and (here / d).resolve() not in skip]
+        found += [here / f for f in files if f.lower() in names]
+    return found
+
+
+_CASE_MARKS = ("run_result.json", "decision.json", "setup_check.json", ".foamagent_state.json")
+# The folders the framework makes cases in.
+_CASE_FOLDERS = ("cases", "mesh_gate")
+
+
+def _case_trees(out_dir: Path) -> List[str]:
+    """The top-level folders of ``out_dir`` that hold a case (an OpenFOAM
+    case, or a case record of the framework's), by name. Solver output is
+    not walked into."""
+    found: List[str] = []
+    for entry in sorted(os.scandir(out_dir), key=lambda e: e.name):
+        if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+            continue
+        for root, dirs, files in os.walk(entry.path):
+            here = Path(root)
+            if any(f in _CASE_MARKS for f in files) or (here / "system" / "controlDict").is_file():
+                found.append(entry.name)
+                break
+            dirs[:] = [d for d in dirs
+                       if not d.startswith(("processor", ".")) and not d.replace(".", "", 1).replace("e-", "", 1).isdigit()]
     return found
 
 
@@ -2588,6 +2638,8 @@ def _run_one_evaluation_case(replica: Path, application: str, env: Dict[str, str
     raised TimeoutExpired instead ended the manager's whole step and threw away
     an hour of compile work.
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("An evaluation-case solve", replica)
     try:
         proc = subprocess.run(
             ["bash", "-lc", f'cd "{replica}" && {application}'],
@@ -4545,6 +4597,57 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 continue
         return None
 
+    def _exposed_read_refusal(raw: Path, p: Path) -> Optional[str]:
+        """In a study exposed to solver code nobody reviewed (case_sandbox),
+        why ``raw`` (as given, made absolute) may not be read through to
+        ``p`` (it resolved to), or None. A case's program may leave a link in
+        the study to a file of the home folder (a login token), or a pipe that
+        never answers, for a read tool to take into the study: a link out of
+        the study, except into the starter folder or the shelf, is not
+        followed, and only regular files and folders are read."""
+        import stat as stat_mod
+
+        from cfd_langgraph.solver_shelf import shelf_root
+
+        own = Path(out_dir).resolve()
+        raw = Path(os.path.abspath(raw))
+        if not (_within(raw, own) or _within(raw, Path(os.path.abspath(out_dir)))):
+            return None
+        if not case_sandbox.needed(own):
+            return None
+        allowed = [own, _starter_root_on_record(), shelf_root().resolve()]
+        if not any(_within(p, a) for a in allowed if a is not None):
+            return (f"Refusing to read {raw}: it is a link out of this study (to {p}). This study is "
+                    "exposed to solver code nobody reviewed, whose cases could have left it there; "
+                    "read the file it should hold from its real place instead.")
+        try:
+            mode = os.stat(p).st_mode
+        except OSError:
+            return None
+        if not (stat_mod.S_ISREG(mode) or stat_mod.S_ISDIR(mode)):
+            return f"Refusing to read {raw}: it is not a regular file (a pipe, socket or device)."
+        return None
+
+    def _exposed_anchor(raw: Path, p: Path) -> Optional[Path]:
+        """For a path in a study exposed to solver code nobody reviewed: the
+        allowed folder (the study, the starter, the shelf) that ``p``, what
+        ``raw`` resolved to, lies in, to open it from without following a
+        link (a case still running could swap the file for a link after the
+        check); None when the read needs no such care."""
+        from cfd_langgraph.solver_shelf import shelf_root
+
+        own = Path(out_dir).resolve()
+        raw = Path(os.path.abspath(raw))
+        if not (_within(raw, own) or _within(raw, Path(os.path.abspath(out_dir)))):
+            return None
+        if not case_sandbox.needed(own):
+            return None
+        starter = _starter_root_on_record()
+        for allowed in (own, starter.resolve() if starter is not None else None, shelf_root().resolve()):
+            if allowed is not None and p != allowed and _within(p, allowed):
+                return allowed
+        return None
+
     def _withheld_note(count: int) -> Dict[str, str]:
         if not count:
             return {}
@@ -4611,6 +4714,11 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 try:
                     if entry.is_dir() and _withheld_dir(entry, scope):
                         withheld += 1
+                        continue
+                    # A link out of an exposed study is shown, not entered.
+                    if entry.is_symlink() and entry.is_dir() and _exposed_read_refusal(entry, entry.resolve()):
+                        lines.append(f"{prefix}{entry.name} -> (a link out of this study; not followed)")
+                        count += 1
                         continue
                 except OSError:
                     continue
@@ -4729,13 +4837,24 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         p = Path(path).expanduser()
         if not p.is_absolute():
             p = _REPO_ROOT / p
+        raw = p
         p = p.resolve()
-        refusal = _read_refusal(p, _read_scope())
+        refusal = _read_refusal(p, _read_scope()) or _exposed_read_refusal(raw, p)
         if refusal:
             return {"error": refusal}
         if not p.is_file():
             return _not_a_file(p)
-        text = p.read_text(encoding="utf-8", errors="ignore")
+        anchor = _exposed_anchor(raw, p)
+        if anchor is not None:
+            try:
+                with case_sandbox.open_inside(anchor, p) as handle:
+                    text = handle.read().decode("utf-8", errors="ignore")
+            except OSError as exc:
+                return {"error": (f"Refusing to read {raw}: it was no longer a plain file of this study "
+                                  f"when opened ({exc}). A case's program may have changed it; read it "
+                                  "again once that case has finished.")}
+        else:
+            text = p.read_text(encoding="utf-8", errors="ignore")
         total = len(text)
 
         # Paging, and a cut that lands on a line.
@@ -4854,7 +4973,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         if shelf_root().is_dir():
             allowed_roots.append(shelf_root().resolve())
-        if not any(p == root or root in p.parents for root in allowed_roots):
+        area = next((root for root in allowed_roots if p == root or root in p.parents), None)
+        if area is None:
             return {
                 "error": (
                     f"Refusing to search outside this study's areas: {p}. Pass a root under "
@@ -4884,6 +5004,10 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         files: List[str] = []
         withheld = 0
         lines: List[str] = []
+        # In a study exposed to solver code nobody reviewed, a case's program
+        # may have left a link to a home-folder file, or a pipe grep would wait
+        # on forever: only regular files are searched there.
+        plain_only = case_sandbox.needed(Path(out_dir))
         try:
             for dirpath, dirnames, filenames in os.walk(p):
                 if time.monotonic() > deadline:
@@ -4896,15 +5020,25 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     else:
                         kept.append(name)
                 dirnames[:] = kept
-                files.extend(str(d / name) for name in filenames if fnmatch.fnmatch(name, glob))
+                files.extend(str(d / name) for name in filenames if fnmatch.fnmatch(name, glob)
+                             and (not plain_only or _plain_file(d / name)))
             for start in range(0, len(files), 500):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return timed_out
-                proc = subprocess.run(
-                    ["grep", "-n", "-H", "-E", pattern, "--", *files[start:start + 500]],
-                    capture_output=True, text=True, timeout=remaining,
-                )
+                batch = ["grep", "-n", "-H", "-E", pattern, "--", *files[start:start + 500]]
+                if plain_only:
+                    # In the sandbox, with the area searched in readable (the
+                    # study, never a folder in it, which could be swapped for
+                    # a link before the launch) and no home folder: a file
+                    # swapped for a link to a home file leads nowhere there.
+                    proc = case_sandbox.run_reader(batch, read=[area], capture_output=True, text=True,
+                                                   errors="replace", timeout=remaining)
+                    if proc.returncode == 126 and "[harness] Refused" in (proc.stderr or ""):
+                        return {"root": str(p), "pattern": pattern, "matches": [], "match_count": 0,
+                                "error": proc.stderr.strip()[-2000:]}
+                else:
+                    proc = subprocess.run(batch, capture_output=True, text=True, timeout=remaining)
                 lines.extend((proc.stdout or "").splitlines())
                 if len(lines) >= max_results:
                     break
@@ -8167,21 +8301,85 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                *[arg for p in protected for arg in ("--ro-bind", str(p), str(p))],
                "--proc", "/proc", "--dev", "/dev",
                "--chdir", str(out_dir), sys.executable, str(script_path), *argv]
-        skip = tuple(file_ledger.running_under(out_dir))
-        before = file_ledger.snapshot(out_dir, skip)
-        # The framework's own modules importable, as in a case's Allrun.post:
-        # a script tested here that imports cfd_langgraph.foam_load must not
-        # fail here and work after the solve.
-        py_env = case_env(settings.openfoam_path)
-        py_env["PYTHONPATH"] = os.pathsep.join(
-            p for p in (str(_REPO_ROOT / "src"), py_env.get("PYTHONPATH", "")) if p)
-        returncode, out, err, timed_out = foam_native.loop.run_script(
-            cmd, out_dir, py_env, max(30, min(int(timeout_s), 7200)))
-        refused = []
-        for p in _protected_files(out_dir):
-            if p not in protected:  # created by the script under a workflow-owned name
-                p.unlink(missing_ok=True)
-                refused.append(str(p))
+        # In a study exposed to solver code nobody reviewed (case_sandbox), a
+        # script may run what a case left (an imported helper, a pickle). It
+        # is then a writer (file_ledger.writer_start): the folders holding the
+        # study's cases are read-only to it, and no case run starts where it
+        # could write until it ends, so it cannot put a forged record into a
+        # case that starts while it runs.
+        starters = [starter_root] if starter_root is not None else []
+        exposed_run = case_sandbox.needed(out_dir, script_path, *starters)
+        ticket: Optional[int] = None
+        placeholders: List[Path] = []
+        try:
+            if exposed_run:
+                ticket, now = file_ledger.writer_start(out_dir)
+                # The folders cases are made in are read-only to it even
+                # before the first case: made empty for the script's time if
+                # missing (and removed after it, if still empty).
+                for name in _CASE_FOLDERS:
+                    if not os.path.lexists(out_dir / name):
+                        (out_dir / name).mkdir()
+                        placeholders.append(out_dir / name)
+                trees = list(dict.fromkeys([*_CASE_FOLDERS, *_case_trees(out_dir)]))
+                file_ledger.writer_keeps(ticket, [out_dir / t for t in trees])
+                skip = tuple(dict.fromkeys([*now, *trees]))
+            else:
+                skip = tuple(file_ledger.running_under(out_dir))
+            before = file_ledger.snapshot(out_dir, skip)
+            # The framework's own modules importable, as in a case's Allrun.post:
+            # a script tested here that imports cfd_langgraph.foam_load must not
+            # fail here and work after the solve.
+            py_env = case_env(settings.openfoam_path)
+            py_env["PYTHONPATH"] = os.pathsep.join(
+                p for p in (str(_REPO_ROOT / "src"), py_env.get("PYTHONPATH", "")) if p)
+            # In an exposed study it runs in the strict sandbox instead: no
+            # network, no home folder, none of the host's environment; the
+            # study writable but for its records, the folders holding cases
+            # and the folders a run is writing; the starter folder readable.
+            sandbox: Any = False
+            running = [out_dir.resolve() / s for s in skip]
+            records: List[Path] = []
+            if exposed_run:
+                cmd = [sys.executable, str(script_path), *argv]
+                # Every record of the study (case_sandbox.RECORDS), the folders
+                # holding cases and the folders a run is writing stay read-only;
+                # the folders above them are pinned (case_sandbox.prepare), so
+                # none can be moved aside and a forged one put in its place.
+                records = sorted(set(protected) | set(_case_records(out_dir, running)))
+                # A record it creates is removed after it, and after a crash by
+                # the next launch's recovery (guard_records).
+                sandbox = {"case": out_dir, "records": False, "skip": skip,
+                           "keep_ro": [*records, *running, out_dir / file_ledger.LEDGER_DIR,
+                                       out_dir / case_sandbox.MARKER],
+                           "ro": starters,
+                           "names": sorted(_PROTECTED_ARTIFACT_NAMES | set(case_sandbox.RECORDS)),
+                           "guard_records": True, "writer": ticket,
+                           "running": lambda: file_ledger.running_under(out_dir)}
+            returncode, out, err, timed_out = foam_native.loop.run_script(
+                cmd, out_dir, py_env, max(30, min(int(timeout_s), 7200)), sandbox=sandbox)
+            refused = []
+            kept = set(protected) | set(records)
+            made_records = _protected_files(out_dir)
+            if sandbox:
+                # The case folders were read-only to the script: what appeared
+                # there in the meantime the framework or a run wrote.
+                running = [*running, *(out_dir.resolve() / s for s in file_ledger.running_under(out_dir))]
+                made_records = [p for p in made_records + _case_records(out_dir, running)
+                                if not any(r == p.parent.resolve() or r in p.parent.resolve().parents
+                                           for r in running)]
+            for p in dict.fromkeys(made_records):
+                if p not in kept:  # created by the script under a workflow-owned name
+                    p.unlink(missing_ok=True)
+                    refused.append(str(p))
+        finally:
+            for folder in placeholders:
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass                      # a case was made in it meanwhile
+            if ticket is not None:
+                file_ledger.writer_end(ticket)
         # What the script wrote, from the study folder before and after it
         # (field data left out): by modification time alone, a file it copied
         # keeping its old time was not among them.
@@ -8196,9 +8394,18 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             log_dir = out_dir / "scratch" / "run_python_output"
             log_dir.mkdir(parents=True, exist_ok=True)
             out_file = log_dir / f"{script_path.stem}_{time.strftime('%Y%m%d_%H%M%S')}.stdout.txt"
-            out_file.write_text(out, encoding="utf-8")
-            long_out = {"stdout_head": out[:3000], "stdout_chars": len(out), "stdout_file": str(out_file),
-                        "stdout_note": "stdout was longer than shown: all of it is in stdout_file."}
+            # A sandboxed script may have left a link on the way there: then
+            # the output is not kept (it would be written where the link
+            # points).
+            if not exposed_run:
+                out_file.write_text(out, encoding="utf-8")
+            elif os.path.realpath(log_dir) == os.path.abspath(log_dir):
+                case_sandbox.write_text(out_file, out)
+            else:
+                out_file = None
+            if out_file is not None:
+                long_out = {"stdout_head": out[:3000], "stdout_chars": len(out), "stdout_file": str(out_file),
+                            "stdout_note": "stdout was longer than shown: all of it is in stdout_file."}
         return {
             "ok": returncode == 0 and not timed_out,
             "returncode": returncode,
@@ -8232,6 +8439,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         """One `python -m cfd_langgraph.nn_coupling` command in run_python's
         sandbox (only the study folder writable), its JSON result; a check's
         result is also kept beside the card it checked (checks.jsonl)."""
+        refused = case_sandbox.refusal("The NN-coupling tools")
+        if refused:
+            return {"ok": False, "error": refused}
         bwrap = shutil.which("bwrap")
         if not bwrap:
             return {"ok": False, "error": "bubblewrap is required to run the nn tools in a sandbox."}
@@ -11003,6 +11213,15 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         case_id = _safe_variant_slug(case_id, "case")
         physics_group = _safe_variant_slug(physics_group, "default")
+        # In a study exposed to solver code nobody reviewed, the sandboxed
+        # launches a crash left unfinished are finished first: a record a
+        # sandboxed script forged before the crash is gone before it is read.
+        if case_sandbox.needed(out_dir / "cases" / case_id):
+            left = case_sandbox.recover()
+            if left:
+                return {"case_id": case_id, "error": (
+                    "Not run: folders an earlier sandboxed run wrote could not be made safe: "
+                    + "; ".join(left)[:1500])}
         start_from = str(start_from or "").strip()
         if start_from:
             attempts_root = out_dir / "previous_attempts"
@@ -14257,12 +14476,68 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                   "foam_decompose_subtasks"}
     runs_cases = {"run_case_native", "run_mesh_gate"}
 
-    def _recorded(fn):
+    def _contained(fn):
+        """The tool, refused in a study exposed to solver code nobody reviewed
+        (case_sandbox) when it runs the study's files outside the sandbox for
+        such code: discovery and its candidates, implementation studies, the
+        network-coupling tools, Perlmutter submission and fetching."""
         import functools
 
         name = fn.__name__
-        if name in reads_only or name in runs_cases:
+        if not (name.startswith(("oed_", "impl_", "nn_")) or name in ("hpc_submit_case", "hpc_fetch_results")):
             return fn
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            refused = case_sandbox.refusal(f"The tool {name}")
+            if refused:
+                return {"ok": False, "error": refused}
+            return fn(*args, **kwargs)
+        return wrapper
+
+    # Tools that only read files and write nothing at all.
+    reads_files_only = {"list_directory", "directory_tree", "find_files", "read_text_file", "grep_files",
+                        "file_history"}
+
+    def _one_at_a_time(fn):
+        """In a study exposed to solver code nobody reviewed, run_python's
+        script (which may write anywhere in the study) runs alone, and every
+        other step waits for it (file_ledger.study_step); the script waits
+        at most its own time limit for them, then returns an error. Tools
+        that only read files need not wait: they read without following
+        links and write nothing."""
+        import functools
+
+        name = fn.__name__
+        if name in reads_files_only:
+            return fn
+
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            if not case_sandbox.needed(out_dir):
+                return fn(*args, **kwargs)
+            script = name == "run_python"
+            try:
+                wait_s = max(30, min(int(kwargs.get("timeout_s") or 1800), 7200)) if script else None
+            except (TypeError, ValueError):
+                wait_s = 1800
+            try:
+                with file_ledger.study_step(out_dir, exclusive=script, wait_s=wait_s):
+                    return fn(*args, **kwargs)
+            except file_ledger.StepBusy as exc:
+                return {"ok": False, "error": (
+                    f"Not run: {exc}. In this study (exposed to solver code nobody reviewed) a script "
+                    "runs only when no other step does (a case run, a paper, an analysis). Run it "
+                    "again when they have finished, not alongside them.")}
+        return wrapper
+
+    def _recorded(fn):
+        import functools
+
+        fn = _contained(fn)
+        name = fn.__name__
+        if name in reads_only or name in runs_cases:
+            return _one_at_a_time(fn)
 
         @functools.wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -14278,7 +14553,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             finally:
                 file_ledger.record_changes(out_dir, out_dir, before, file_ledger.snapshot(out_dir, skip),
                                            f"manager: {name}", "tool")
-        return wrapper
+        return _one_at_a_time(wrapper)
 
     def file_history(path: str) -> dict:
         """Where a file of this study is now and how it got there, from the

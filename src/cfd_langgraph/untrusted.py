@@ -30,7 +30,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 BWRAP = "/usr/bin/bwrap"
 # The environment bubblewrap itself starts with.
@@ -72,12 +72,18 @@ def _system_binds() -> List[str]:
 
 def argv(cmd: Sequence[str], *, workdir: Path, rw: Iterable[Path] = (), ro: Iterable[Path] = (),
          network: bool = False, env: Optional[Dict[str, str]] = None,
-         scratch: Optional[Path] = None) -> List[str]:
+         scratch: Optional[Path] = None,
+         protect: Iterable[Tuple[Path, Path]] = (),
+         extra: Sequence[str] = ()) -> List[str]:
     """The bubblewrap command line that runs ``cmd`` in ``workdir`` with only
     ``rw`` writable and ``ro`` (plus the system) readable. ``scratch``: a
     folder on disk holding the private /tmp and /dev/shm (counted by run's
     storage watch; this bubblewrap cannot cap the size of a tmpfs), else
-    memory-backed ones."""
+    memory-backed ones. ``protect``: (source, destination) pairs bound
+    read-only after everything else, so a file or folder inside a writable
+    folder stays read-only (a later mount covers an earlier one). ``extra``:
+    more bubblewrap mount arguments, after the read-only folders and before
+    the writable ones (a folder hidden in a starter, a GPU's device node)."""
     if not available():
         raise Unavailable(f"{BWRAP} is not installed; code that nobody reviewed is not run without it")
     args = [BWRAP, "--unshare-all"] + (["--share-net"] if network else []) + [
@@ -95,8 +101,11 @@ def argv(cmd: Sequence[str], *, workdir: Path, rw: Iterable[Path] = (), ro: Iter
     args += ["--dir", HOME]
     for p in ro:
         args += ["--ro-bind", str(p), str(p)]
+    args += [str(a) for a in extra]
     for p in rw:
         args += ["--bind", str(p), str(p)]
+    for src, dest in protect:
+        args += ["--ro-bind", str(src), str(dest)]
     # The sandbox's own root and /dev are memory-backed and uncounted: read
     # only, once every mount point exists (device nodes and the binds above
     # are mounts of their own and keep their modes).
@@ -253,7 +262,7 @@ def _tail(path: Path, cap: int = TEXT_CAP) -> str:
 def run(cmd: Sequence[str], *, workdir: Path, timeout: float, rw: Iterable[Path] = (),
         ro: Iterable[Path] = (), network: bool = False, env: Optional[Dict[str, str]] = None,
         log_dir: Optional[Path] = None, storage: Optional[Dict[Path, int]] = None,
-        output_cap: int = OUTPUT_CAP) -> Dict[str, Any]:
+        output_cap: int = OUTPUT_CAP, protect: Iterable[Tuple[Path, Path]] = ()) -> Dict[str, Any]:
     """Run ``cmd`` sandboxed. Stops the whole sandbox when it passes its
     deadline, writes more than ``output_cap`` bytes of output, a folder in
     ``storage`` (with what its processes hold in deleted files) grows past
@@ -266,7 +275,8 @@ def run(cmd: Sequence[str], *, workdir: Path, timeout: float, rw: Iterable[Path]
     logs = Path(tempfile.mkdtemp(prefix="untrusted_")) if own_logs else Path(log_dir)
     logs.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="scratch-", dir=str(logs)))
-    full = argv(cmd, workdir=workdir, rw=rw, ro=ro, network=network, env=env, scratch=scratch)
+    full = argv(cmd, workdir=workdir, rw=rw, ro=ro, network=network, env=env, scratch=scratch,
+                protect=protect)
     out_path, err_path = logs / "stdout.txt", logs / "stderr.txt"
     watched = [Path(p) for p in rw] + [scratch]
     floors = {p: min(FREE_FLOOR, _free(p) // 2) for p in watched}

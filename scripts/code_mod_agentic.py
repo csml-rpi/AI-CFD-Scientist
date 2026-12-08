@@ -42,6 +42,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -157,10 +158,18 @@ def _visible_gpu_minors() -> Optional[List[int]]:
     tokens = [t.strip().lower() for t in raw.split(",") if t.strip()]
     if not tokens:
         return []
+    # nvidia-smi from the system's own folders, with a bare environment: PATH
+    # can hold a solver's folders put first (translate_case), and a program
+    # named nvidia-smi there would run here, on the host, before any sandbox.
+    from cfd_langgraph.untrusted import LAUNCH_ENV
+
+    smi = shutil.which("nvidia-smi", path="/usr/bin:/bin:/usr/local/bin:/usr/local/nvidia/bin")
+    if not smi:
+        return None
     try:
         listing = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=30, check=True,
+            [smi, "--query-gpu=index,uuid,pci.bus_id", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=30, check=True, env=dict(LAUNCH_ENV),
         ).stdout
     except Exception:
         return None
@@ -197,6 +206,34 @@ def _network_args() -> List[str]:
     """bwrap arguments for the network: none (the host's), or its own empty
     network namespace when SHELL_OFFLINE is "1"."""
     return ["--unshare-net"] if os.environ.get(SHELL_OFFLINE, "").strip() == "1" else []
+
+
+# The host's variables a strict shell keeps (strict_shell): search paths,
+# OpenFOAM's and MPI's own, the locale and a few run settings; never keys,
+# tokens or anything else of the host's.
+_STRICT_KEEP = ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "LANG", "LANGUAGE", "TERM", "USER", "LOGNAME",
+                "SHELL", "TZ", "HOME", "OMP_NUM_THREADS", "CUDA_VISIBLE_DEVICES", "MPLBACKEND",
+                "PYVISTA_OFF_SCREEN", "CFD_SCIENTIST_INSIDE_STUDY", SHELL_OFFLINE)
+_STRICT_PREFIXES = ("WM_", "FOAM_", "MPI_", "OPAL_", "OMPI_", "ParaView_", "LC_")
+
+
+# Of those, the ones set inside as they are (the search paths are cut to the
+# folders bound inside, and OpenFOAM's own come from its bashrc).
+_STRICT_INSIDE = ("CUDA_VISIBLE_DEVICES", "OMP_NUM_THREADS", "MPLBACKEND", "PYVISTA_OFF_SCREEN",
+                  "CFD_SCIENTIST_INSIDE_STUDY", SHELL_OFFLINE, "TERM", "TZ", "LANGUAGE")
+
+
+def strict_shell(paths: Sequence[Optional[Path]]) -> Optional[Dict[str, Any]]:
+    """For a shell on files of a study exposed to solver code nobody reviewed
+    (cfd_langgraph.case_sandbox), which runs in a case's sandbox: the
+    environment it starts from (the host's, cut to _STRICT_KEEP). None when
+    ``paths`` need no such shell."""
+    from cfd_langgraph import case_sandbox
+
+    if not case_sandbox.needed(*paths):
+        return None
+    env = {k: v for k, v in os.environ.items() if k in _STRICT_KEEP or k.startswith(_STRICT_PREFIXES)}
+    return {"env": env}
 
 
 def _accelerator_sandbox_args() -> List[str]:
@@ -360,6 +397,13 @@ class Sandbox:
         # search charges it: a line per launch in this log, written by the
         # solver wrappers on the sandbox's PATH (_solver_shim_dir).
         self.launch_log = self.run_dir / "agentic_solver_launches.log"
+        from cfd_langgraph import case_sandbox as _cs
+
+        # Before anything a sandboxed command left here is read: the launches
+        # a crash left unfinished are finished (case_sandbox).
+        if _cs.needed(self.run_dir) and _cs.recover():
+            self._strict_unsafe = ("refused: folders an earlier sandboxed run wrote could not be "
+                                   "made safe; nothing more runs here until they are")
         self._launches_before = self._launch_count()
         # Per-path write counter for the perfectionism-stall circuit-breaker.
         # Generic across topics — any file written more than
@@ -387,8 +431,21 @@ class Sandbox:
         # Test-set targets this study withholds from candidates: copies holding only
         # the legal input fields are mounted over the originals, and files that
         # cannot be split are hidden (cfd_langgraph.withheld_data).
+        from cfd_langgraph import case_sandbox as _case_sandbox
         from cfd_langgraph.withheld_data import find_manifest, load_manifest
-        self._withheld = load_manifest(find_manifest(self.run_dir))
+
+        # In a study exposed to solver code nobody reviewed, the commands here
+        # may write anything in the run directory: a manifest there is not
+        # the framework's (it could name a home folder to show again), and
+        # what any manifest says may only hide, never show more.
+        # (The same inputs the shell's choice weighs: strict_shell.)
+        exposed = _case_sandbox.needed(self.run_dir, self.starter_root, self.starter_case)
+        self._exposed = exposed
+        found = find_manifest(self.run_dir, outside=self.run_dir if exposed else None)
+        self._withheld = load_manifest(found)
+        self._withheld_home: Optional[Path] = Path(found).resolve().parent if exposed and found else None
+        if exposed:
+            self._withheld = self._only_hiding(self._withheld, found)
         # The executables whose launches are the measured cost in this study.
         # Defaults to the OpenFOAM flow solvers; a study whose candidates are
         # trained rather than solved names its own, so the budget still
@@ -463,9 +520,10 @@ class Sandbox:
                 effect = entry
         revealed = any(entry.get("action") == "reveal"
                        and (rp == Path(entry["path"]) or Path(entry["path"]) in rp.parents)
+                       and self._reveal_ok(entry["path"])
                        for entry in entries)
         if effect is not None and not revealed:
-            if effect.get("action") == "replace":
+            if effect.get("action") == "replace" and self._replacement_ok(effect.get("source")):
                 p = Path(effect["source"])
             else:
                 return {"ok": False, "error": (
@@ -594,11 +652,77 @@ class Sandbox:
         return out
 
     def _launch_count(self) -> int:
+        # The run directory's commands may have left a pipe by this name: it
+        # is never waited on; in an exposed study a link by this name is not
+        # followed either (elsewhere a linked log still counts).
+        flags = os.O_RDONLY | os.O_NONBLOCK | (os.O_NOFOLLOW if getattr(self, "_exposed", False) else 0)
         try:
-            with open(self.launch_log, "rb") as f:
-                return sum(1 for _ in f)
+            fd = os.open(self.launch_log, flags)
         except OSError:
             return 0
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return 0
+            return sum(1 for _ in f)
+
+    def _replacement_ok(self, path: Any) -> bool:
+        """Whether a manifest's replacement file may be read or shown now: in
+        an exposed study, a regular file (not a link) in the manifest's own
+        folder, checked again at each use (it could have been swapped since
+        the manifest was read); elsewhere, always."""
+        home = self._withheld_home
+        if home is None:
+            return True
+        try:
+            if not path or not stat.S_ISREG(os.lstat(str(path)).st_mode):
+                return False
+            real = Path(os.path.realpath(str(path)))
+        except (OSError, ValueError):
+            return False
+        return real == home or home in real.parents
+
+    def _reveal_ok(self, path: Any) -> bool:
+        """Whether a folder the manifest shows again may be shown now: in an
+        exposed study only inside the starter folders this sandbox reads
+        anyway, checked again at each use; elsewhere, always."""
+        if self._withheld_home is None:
+            return True
+        readable = [r.resolve() for r in (self.starter_case, self.starter_root) if r is not None]
+        try:
+            real = Path(os.path.realpath(str(path)))
+        except (OSError, ValueError):
+            return False
+        return any(real == r or r in real.parents for r in readable)
+
+    def _empty_file(self) -> str:
+        """The manifest's empty stand-in while still a plain file of its
+        folder, else /dev/null."""
+        empty = self._withheld.get("empty_file")
+        return str(empty) if empty and self._replacement_ok(empty) else "/dev/null"
+
+    def _only_hiding(self, manifest: Dict[str, Any], where: Optional[str]) -> Dict[str, Any]:
+        """A withholding manifest kept to what can only hide: a folder shown
+        again only inside the starter folders this sandbox reads anyway; a
+        replacement only from a regular file (not a link) in the manifest's
+        own folder, else the original is hidden instead; the empty stand-in
+        likewise, else /dev/null."""
+        if not manifest or not where:
+            return manifest
+        plain = self._replacement_ok
+        entries: List[Dict[str, Any]] = []
+        for entry in manifest.get("entries") or []:
+            if not isinstance(entry, dict) or not entry.get("path") or not os.path.isabs(str(entry["path"])):
+                continue
+            action = entry.get("action")
+            if action == "reveal":
+                if self._reveal_ok(entry["path"]):
+                    entries.append(entry)
+            elif action == "replace" and plain(entry.get("source")):
+                entries.append(entry)
+            else:
+                entries.append({**entry, "action": "hide"})
+        empty = manifest.get("empty_file")
+        return {**manifest, "entries": entries, "empty_file": empty if plain(empty) else "/dev/null"}
 
     @property
     def solver_invocations(self) -> int:
@@ -619,11 +743,92 @@ class Sandbox:
         the agent had sent to a log file: it saw rc 97 beside
         solver_runs_left 139, took the launcher for broken and ran the real
         binary directly (search_ablation T0_s1, 2026-11-14). The launcher
-        writes the reason to <launch log>.refused instead."""
+        writes the reason to <launch log>.refused instead. Read without
+        following a link and only from a regular file, at most 64 KB: a
+        command in the run directory can replace it."""
+        import stat as stat_mod
+
         try:
-            return Path(str(self.launch_log) + ".refused").read_text().strip()
+            fd = os.open(str(self.launch_log) + ".refused", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError:
             return ""
+        try:
+            if not stat_mod.S_ISREG(os.fstat(fd).st_mode):
+                return ""
+            return os.read(fd, 65536).decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        finally:
+            os.close(fd)
+
+    def _strict_finish(self, token: Optional[Dict[str, Any]]) -> str:
+        """After a command of the strict shell (strict_shell), the run
+        directory made safe for the tools of this agent that read and write
+        it on the host (cfd_langgraph.case_sandbox.finish): links that lead
+        out of it or nowhere, pipes and other special files removed. Returns
+        a note of what was removed ('' if nothing). When it cannot be made
+        safe, no further command runs."""
+        if token is None:
+            return ""
+        from cfd_langgraph import case_sandbox
+
+        try:
+            removed = case_sandbox.finish(token)
+        except case_sandbox.Untidy as exc:
+            self._strict_unsafe = (f"refused: the run directory could not be made safe after the last "
+                                   f"command ({exc}); no further command runs in it")
+            return "[harness] " + self._strict_unsafe
+        if not removed:
+            return ""
+        return ("[harness] Removed after the command, as the sandbox requires: "
+                + "; ".join(removed[:20]) + (f"; and {len(removed) - 20} more" if len(removed) > 20 else ""))
+
+    def _plain_shell(self, bwrap: str, hidden: List[str], accelerators: List[str], cwd_p: Path,
+                     full: str) -> List[str]:
+        """The shell's bubblewrap command line outside a study exposed to
+        solver code nobody reviewed: the host read-only, ``hidden`` masked,
+        the run directory writable, ``accelerators`` (the run's GPUs)."""
+        sandbox_cmd = [
+            bwrap,
+            "--die-with-parent",
+            "--new-session",
+            # Own PID namespace, so nothing this command starts can outlive it.
+            #
+            # Without it --die-with-parent bounds only the bwrap process, and a
+            # `nohup ... &` inside the shell escapes onto the host and keeps
+            # running. Measured on run closure_20260826_codex:
+            # crossgrad_ksource_solver_fit backgrounded its optimiser, the
+            # agent was killed at the wall clock 0.9 hours in, and the orphan
+            # ran a further 5.7 hours -- finishing 16 of the 32 objective
+            # evaluations it needed and writing them to a ledger nobody was
+            # left to read. Under a PID namespace, bwrap's init exiting takes
+            # every descendant with it, so the work either completes inside the
+            # call that started it or does not happen at all. That is a
+            # lifecycle guarantee rather than a check on what the command says,
+            # so it cannot be worked around by phrasing the command differently.
+            "--unshare-pid",
+            "--ro-bind", "/", "/",
+        ]
+        sandbox_cmd += hidden
+        try:
+            self.run_dir.relative_to(Path("/tmp"))
+            run_is_under_tmp = True
+        except ValueError:
+            run_is_under_tmp = False
+        if not run_is_under_tmp:
+            sandbox_cmd += ["--tmpfs", "/tmp"]
+        sandbox_cmd += [
+            "--bind", str(self.run_dir), str(self.run_dir),
+            "--proc", "/proc",
+            "--dev", "/dev",
+        ]
+        sandbox_cmd += accelerators
+        sandbox_cmd += _network_args()
+        sandbox_cmd += [
+            "--chdir", str(cwd_p),
+            "bash", "-lc", full,
+        ]
+        return sandbox_cmd
 
     def _run_dir_state(self) -> str:
         """Every file under the run directory by path, size and modification
@@ -791,64 +996,70 @@ class Sandbox:
                     "refusing to run an unrestricted shell"
                 ),
             }
-        sandbox_cmd = [
-            bwrap,
-            "--die-with-parent",
-            "--new-session",
-            # Own PID namespace, so nothing this command starts can outlive it.
-            #
-            # Without it --die-with-parent bounds only the bwrap process, and a
-            # `nohup ... &` inside the shell escapes onto the host and keeps
-            # running. Measured on run closure_20260826_codex:
-            # crossgrad_ksource_solver_fit backgrounded its optimiser, the
-            # agent was killed at the wall clock 0.9 hours in, and the orphan
-            # ran a further 5.7 hours -- finishing 16 of the 32 objective
-            # evaluations it needed and writing them to a ledger nobody was
-            # left to read. Under a PID namespace, bwrap's init exiting takes
-            # every descendant with it, so the work either completes inside the
-            # call that started it or does not happen at all. That is a
-            # lifecycle guarantee rather than a check on what the command says,
-            # so it cannot be worked around by phrasing the command differently.
-            "--unshare-pid",
-            "--ro-bind", "/", "/",
-        ]
+        # On files of a study exposed to solver code nobody reviewed, the
+        # shell is strict (strict_shell): it runs in a case's sandbox
+        # (cfd_langgraph.case_sandbox), the run directory its case.
+        strict = strict_shell((self.run_dir, self.starter_root, self.starter_case))
+        # What is hidden from the shell (other studies' outputs, held-out
+        # data) and the GPUs it is given, in either shell.
+        hidden: List[str] = []
         for masked in _withheld_mounts(
             self.run_dir, self.starter_root, (self.starter_case, self.starter_root, self.wm)
         ):
-            sandbox_cmd += ["--tmpfs", masked]
+            hidden += ["--tmpfs", masked]
         entries = self._withheld.get("entries") or []
         for entry in entries:
             if entry.get("action") == "replace":
-                sandbox_cmd += ["--ro-bind", entry["source"], entry["path"]]
+                # Shown only while still a plain file of the manifest's (else hidden).
+                shown = entry["source"] if self._replacement_ok(entry.get("source")) else self._empty_file()
+                hidden += ["--ro-bind", shown, entry["path"]]
             elif entry.get("action") == "reveal":
                 continue
             elif entry.get("is_dir"):
-                sandbox_cmd += ["--tmpfs", entry["path"]]
+                hidden += ["--tmpfs", entry["path"]]
             else:
-                sandbox_cmd += ["--ro-bind", self._withheld.get("empty_file", "/dev/null"), entry["path"]]
+                hidden += ["--ro-bind", self._empty_file(), entry["path"]]
         # Training samples' own folders inside a hidden folder, shown again
         # after it is hidden (a raw dataset holding train and test side by side).
         for entry in entries:
-            if entry.get("action") == "reveal":
-                sandbox_cmd += ["--ro-bind", entry["path"], entry["path"]]
-        try:
-            self.run_dir.relative_to(Path("/tmp"))
-            run_is_under_tmp = True
-        except ValueError:
-            run_is_under_tmp = False
-        if not run_is_under_tmp:
-            sandbox_cmd += ["--tmpfs", "/tmp"]
-        sandbox_cmd += [
-            "--bind", str(self.run_dir), str(self.run_dir),
-            "--proc", "/proc",
-            "--dev", "/dev",
-        ]
-        sandbox_cmd += _accelerator_sandbox_args()
-        sandbox_cmd += _network_args()
-        sandbox_cmd += [
-            "--chdir", str(cwd_p),
-            "bash", "-lc", full,
-        ]
+            if entry.get("action") == "reveal" and self._reveal_ok(entry["path"]):
+                hidden += ["--ro-bind", entry["path"], entry["path"]]
+        accelerators = _accelerator_sandbox_args()
+        strict_token: Optional[Dict[str, Any]] = None
+        launch_env: Optional[Dict[str, str]] = None
+        if strict is not None:
+            from cfd_langgraph import case_sandbox, untrusted
+
+            if getattr(self, "_strict_unsafe", ""):
+                return {"ok": False, "error": self._strict_unsafe}
+            # Only the folders it needs are visible (the system, OpenFOAM,
+            # the shelf, Python, this repository, the starter), not the
+            # host's root: no /run sockets, no /etc/environment. bubblewrap
+            # starts by its fixed path with a bare environment; the records
+            # of the run directory stay read-only; a crash is made good by
+            # the next launch (the sandbox's journal).
+            extra = list(hidden)
+            inside_env = {k: strict["env"][k] for k in _STRICT_INSIDE if strict["env"].get(k)}
+            i = 0
+            while i < len(accelerators):
+                if accelerators[i] == "--setenv":
+                    inside_env[accelerators[i + 1]] = accelerators[i + 2]
+                    i += 3
+                else:
+                    extra.append(accelerators[i])
+                    i += 1
+            readable = [Path(p) for p in (self.starter_root, self.starter_case, self.wm,
+                                          *[d for d in shim.split(":") if d]) if p and Path(p).exists()]
+            keep = [p for p in (self.run_dir / "agentic_trajectory.log",) if os.path.lexists(p)]
+            try:
+                sandbox_cmd, launch_env, strict_token = case_sandbox.prepare(
+                    ["bash", "-lc", full], cwd_p, strict["env"], case=self.run_dir,
+                    ro=[*readable, *case_sandbox.repo_ro()], keep_ro=keep, openfoam=str(install or ""),
+                    extra=extra, extra_env=inside_env)
+            except (case_sandbox.Refused, untrusted.Unavailable) as exc:
+                return {"ok": False, "error": f"refused: {exc}"}
+        else:
+            sandbox_cmd = self._plain_shell(bwrap, hidden, accelerators, cwd_p, full)
         t = self._bash_allowance(timeout)
         # Said up front when the allowance is cut, not discovered at the kill:
         # an agent that asked for 6500 s and silently got 4816 s planned the
@@ -869,23 +1080,32 @@ class Sandbox:
         # and returns, which left the real work running: on
         # malmo_gemma_20260911 five cut-off training loops carried on in the
         # background while the agent retried the same command five times.
-        proc = subprocess.Popen(
-            sandbox_cmd,
-            text=True,
-            # Replaced, not raised: a command whose output was cut mid-character
-            # (`head -c`) or held non-UTF-8 bytes used to raise
-            # UnicodeDecodeError, and the agent got no output at all.
-            encoding="utf-8",
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                sandbox_cmd,
+                env=launch_env,
+                text=True,
+                # Replaced, not raised: a command whose output was cut mid-character
+                # (`head -c`) or held non-UTF-8 bytes used to raise
+                # UnicodeDecodeError, and the agent got no output at all.
+                encoding="utf-8",
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+        except BaseException:
+            # Its sandbox made good now, not left for a later launch.
+            self._strict_finish(strict_token)
+            raise
         try:
             out, err = proc.communicate(timeout=t)
         except subprocess.TimeoutExpired:
             self._kill_process_group(proc)
             tout, terr = proc.communicate()
+            tidied = self._strict_finish(strict_token)
+            if tidied:
+                terr = (terr or "") + "\n" + tidied
             ceiling = self._bash_ceiling()
             note = (
                 f"Stopped after {t}s, the time this command was allowed, and "
@@ -911,8 +1131,16 @@ class Sandbox:
             self._note_bash_result(repeat_key, timed_out)
             self.last_call_changed = self._run_dir_state() != state_before
             return timed_out
+        except BaseException:
+            # Stopped from outside (an interrupt): its sandbox made good now.
+            self._kill_process_group(proc)
+            self._strict_finish(strict_token)
+            raise
         out = out or ""
         err = err or ""
+        tidied = self._strict_finish(strict_token)
+        if tidied:
+            err += "\n" + tidied
         result = {
             "ok": True,
             "rc": int(proc.returncode),
@@ -2040,8 +2268,20 @@ def run_agent_loop(
     # candidate relaunched after its process was killed lost the only record of
     # its earlier work: malmo_qwen38flash_openrouter_20260913 lost a
     # 183k-character, four-hour trajectory that way.
+    # In a study exposed to solver code nobody reviewed, opened without
+    # following a link: a command of an earlier attempt that ended before its
+    # folder was tidied may have left one at this name (to a file of the home
+    # folder, for this process to append to).
+    from cfd_langgraph import case_sandbox as _sandbox
+
+    if _sandbox.needed(run_dir, starter_case, starter_root):
+        if os.path.islink(trajectory_log) or (os.path.lexists(trajectory_log) and not trajectory_log.is_file()):
+            trajectory_log.unlink()
+        log_fh = os.fdopen(os.open(trajectory_log, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                                   0o644), "a", encoding="utf-8")
+    else:
+        log_fh = open(trajectory_log, "a", encoding="utf-8")
     earlier_log = trajectory_log.is_file() and trajectory_log.stat().st_size > 0
-    log_fh = open(trajectory_log, "a", encoding="utf-8")
 
     def log(msg: str) -> None:
         log_fh.write(msg + "\n")

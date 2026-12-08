@@ -29,19 +29,30 @@ record per folder with "files" and "bytes".
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import itertools
 import json
 import os
+import stat
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 LEDGER_DIR = ".ledger"
 _FILE = "files.jsonl"
 _HASH_LIMIT = 64 * 1024 * 1024
 _LOCK = threading.Lock()
 _RUNNING: Dict[str, int] = {}  # case folders whose run is in progress, and how many runs
+# Sandboxed study scripts running now (case_sandbox, a study exposed to code
+# nobody reviewed): each one's writable folder and the folders read-only to it.
+_WRITERS: Dict[int, Tuple[str, Tuple[str, ...]]] = {}
+# Sandboxed launches now (case_sandbox.prepare to finish): their writable folders.
+_BUSY: Dict[int, Tuple[str, ...]] = {}
+_CHANGED = threading.Condition(_LOCK)
+_TICKETS = itertools.count(1)
 
 Snapshot = Dict[str, Tuple[int, int, int]]  # relative path -> (size, mtime_ns, ctime_ns)
 
@@ -129,14 +140,156 @@ def snapshot(folder: Path, skip: Iterable[str] = ()) -> Snapshot:
     return found
 
 
+def _under(key: str, root: str) -> bool:
+    return key == root or key.startswith(root + os.sep)
+
+
+def _held(key: str, ticket: Optional[int] = None) -> bool:
+    """Whether a sandboxed study script running now (other than ``ticket``)
+    could write in ``key``."""
+    return any(t != ticket and _under(key, root) and not any(_under(key, r) for r in kept)
+               for t, (root, kept) in _WRITERS.items())
+
+
 def running(folder: Path, on: bool) -> None:
     """Mark a case folder's run as started (``on``) or ended. A manager tool's
-    record leaves out folders being run: their files are the run's."""
+    record leaves out folders being run: their files are the run's. A run
+    starts only when no sandboxed study script running now could write in
+    its folder (writer): it waits for that script to end, which no
+    script can outlast its time limit."""
     key = str(Path(folder).resolve())
-    with _LOCK:
+    with _CHANGED:
+        if on:
+            while _held(key):
+                _CHANGED.wait(timeout=30)
         _RUNNING[key] = _RUNNING.get(key, 0) + (1 if on else -1)
         if _RUNNING[key] <= 0:
             _RUNNING.pop(key)
+
+
+class _Steps:
+    """The manager steps of one study now (study_step)."""
+
+    def __init__(self) -> None:
+        self.readers = 0
+        self.writer = False
+        self.waiting = 0
+        self.cond = threading.Condition()
+
+
+_STEPS: Dict[str, _Steps] = {}
+_HELD = threading.local()
+
+
+class StepBusy(TimeoutError):
+    """A study script (study_step, exclusive) waited its time for the other
+    steps of the study to end."""
+
+
+@contextlib.contextmanager
+def study_step(root: Path, exclusive: bool = False, wait_s: Optional[float] = None) -> Iterator[None]:
+    """One manager step in a study exposed to code nobody reviewed. A
+    sandboxed study script (``exclusive``) may write anywhere in the study,
+    so it runs only when no other step does, and the others wait while it
+    runs or waits to: no step of the framework then writes or reads a path
+    the script could have swapped for a link meanwhile. A script waits at
+    most ``wait_s`` seconds (then StepBusy). A step started from inside a
+    step of the same thread is part of it and never waits on itself; a
+    script started from inside another step is refused (StepBusy)."""
+    key = str(Path(root).resolve())
+    held: Dict[str, str] = getattr(_HELD, "steps", None) or {}
+    _HELD.steps = held
+    if key in held:
+        if exclusive and held[key] != "x":
+            raise StepBusy("a study script cannot run from inside another step of the study")
+        yield
+        return
+    with _LOCK:
+        steps = _STEPS.setdefault(key, _Steps())
+    with steps.cond:
+        if exclusive:
+            deadline = None if wait_s is None else time.monotonic() + max(0.0, wait_s)
+            steps.waiting += 1
+            try:
+                while steps.writer or steps.readers:
+                    left = None if deadline is None else deadline - time.monotonic()
+                    if left is not None and left <= 0:
+                        raise StepBusy(f"other steps of the study still ran after {wait_s:.0f} s")
+                    steps.cond.wait(timeout=30 if left is None else min(30, left))
+            finally:
+                steps.waiting -= 1
+                steps.cond.notify_all()
+            steps.writer = True
+        else:
+            while steps.writer or steps.waiting:
+                steps.cond.wait(timeout=30)
+            steps.readers += 1
+    held[key] = "x" if exclusive else "s"
+    try:
+        yield
+    finally:
+        held.pop(key, None)
+        with steps.cond:
+            if exclusive:
+                steps.writer = False
+            else:
+                steps.readers -= 1
+            steps.cond.notify_all()
+
+
+def busy(folders: Iterable[Path], ticket: Optional[int] = None) -> int:
+    """A sandboxed launch that writes ``folders`` (case_sandbox.prepare): it
+    waits until no study script running now, other than ``ticket`` (its
+    own), could write in them, then holds them until idle(): a script that
+    starts meanwhile is given them read-only (writer_start)."""
+    keys = tuple(str(Path(f).resolve()) for f in folders)
+    with _CHANGED:
+        while any(_held(k, ticket) for k in keys):
+            _CHANGED.wait(timeout=30)
+        token = next(_TICKETS)
+        _BUSY[token] = keys
+    return token
+
+
+def idle(token: Optional[int]) -> None:
+    with _CHANGED:
+        _BUSY.pop(token, None)
+        _CHANGED.notify_all()
+
+
+def writer_start(root: Path) -> Tuple[int, List[str]]:
+    """A sandboxed study script that may write in ``root`` is starting: from
+    now on no case run or sandboxed launch starts where it could write
+    (running, busy). It first waits for another such script over the same
+    folders (each would wait on the other's launch), and for a launch that
+    writes all of ``root``. Returns its ticket and the folders (relative to
+    ``root``) running or written by a launch now, which it must be given
+    read-only."""
+    key = str(Path(root).resolve())
+    with _CHANGED:
+        while (any(_under(key, r) or _under(r, key) for r, _ in _WRITERS.values())
+               or any(_under(key, k) for keys in _BUSY.values() for k in keys)):
+            _CHANGED.wait(timeout=30)
+        ticket = next(_TICKETS)
+        held = list(_RUNNING) + [k for keys in _BUSY.values() for k in keys]
+        now = sorted({os.path.relpath(k, key) for k in held if k.startswith(key + os.sep)})
+        _WRITERS[ticket] = (key, tuple(os.path.join(key, r) for r in now))
+    return ticket, now
+
+
+def writer_keeps(ticket: int, folders: Iterable[Path]) -> None:
+    """More folders read-only to the script: a run may start in them."""
+    with _CHANGED:
+        if ticket in _WRITERS:
+            root, kept = _WRITERS[ticket]
+            _WRITERS[ticket] = (root, kept + tuple(str(Path(f).resolve()) for f in folders))
+            _CHANGED.notify_all()
+
+
+def writer_end(ticket: int) -> None:
+    with _CHANGED:
+        _WRITERS.pop(ticket, None)
+        _CHANGED.notify_all()
 
 
 def running_under(root: Path) -> List[str]:
@@ -157,14 +310,22 @@ def changes(before: Snapshot, after: Snapshot) -> Dict[str, List[str]]:
 
 
 def _sha256(path: Path) -> Optional[str]:
+    # Only a regular file, opened without waiting on a pipe: a folder a
+    # sandboxed program wrote may hold one by any name, and reading it would
+    # block this process for good.
     try:
-        if path.stat().st_size > _HASH_LIMIT:
-            return None
-        digest = hashlib.sha256()
-        with open(path, "rb") as f:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > _HASH_LIMIT:
+                return None
+            digest = hashlib.sha256()
             for block in iter(lambda: f.read(1 << 20), b""):
                 digest.update(block)
-        return digest.hexdigest()
+            return digest.hexdigest()
     except OSError:
         return None
 

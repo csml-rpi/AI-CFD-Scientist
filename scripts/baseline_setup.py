@@ -284,6 +284,8 @@ def run_baseline_case(
     set it up that way), run it through foam_run_simple.py. Returns the run
     result dict.
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running the baseline case", run_dir, starter_case)
     baseline_dir = run_dir / "baseline_case"
     baseline_dir.mkdir(parents=True, exist_ok=True)
     result_path = baseline_dir / "baseline_run_result.json"
@@ -359,6 +361,8 @@ def run_bound_comparator_on_baseline(
          (no naming-convention assumption; cached at classifier_cache_path
          so OED later reuses without re-spending tokens).
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running the bound comparator", baseline_case)
     script = str(objective_contract.get("comparator_script", "") or "").strip()
     sp: Optional[Path] = None
     if script and Path(script).is_file():
@@ -379,6 +383,9 @@ def run_bound_comparator_on_baseline(
                 refs.append(c)
                 break
     ref = refs[0] if refs else None
+    # What actually runs and is read, not only the case: a comparator or a
+    # reference taken from a study exposed to solver code nobody reviewed.
+    require_contained("Running the bound comparator", sp, sp.parent, ref)
 
     out_dir = baseline_case / "_baseline_comparison"
     out_dir.mkdir(parents=True, exist_ok=True)
