@@ -954,8 +954,9 @@ def test_search_and_refs() -> None:
         sent.append(request.full_url)
         return io.BytesIO(json.dumps(reply).encode())
 
-    real = urllib.request.urlopen
+    real, real_try = urllib.request.urlopen, sa._github_try
     urllib.request.urlopen = fake
+    sa._github_try = lambda: ""                  # GitHub answers (test_no_internet: when it does not)
     study = TMP / "search_study"
     study.mkdir()
     try:
@@ -981,7 +982,7 @@ def test_search_and_refs() -> None:
         finally:
             sa.MAX_SEARCHES = saved
     finally:
-        urllib.request.urlopen = real
+        urllib.request.urlopen, sa._github_try = real, real_try
 
     repo = make_repo("refsSolver", "refsFoam")
     path = repo[len("file://"):]
@@ -1007,6 +1008,360 @@ def test_search_and_refs() -> None:
         assert "switched off" in tool["shelf_search"]("porous")["error"]
     finally:
         os.environ[sa.SETTING] = "1"
+
+
+def _record(study: Path) -> Dict[str, Any]:
+    return json.loads((study / sa.RECORD_NAME).read_text())
+
+
+def test_no_internet() -> None:
+    """A machine whose model can be reached but not the internet: GitHub is
+    tried three times, waiting between tries, before the study decides it
+    cannot be reached; a hiccup is not enough. Then search, refs and fetch
+    answer at once (no git, nothing counted) and point to shelf_write, and a
+    download cut off by the network does not count. A solver the agent wrote
+    from memory is stored like a download, refused while GitHub answers,
+    built and tested the same way, and disclosed as written by the AI
+    system: the paper and the audit ask for that sentence, not a repository."""
+    import http.client
+    import io
+    import urllib.request
+
+    import stage_gate_audit as audit
+    from cfd_langgraph.config import Settings
+    from cfd_langgraph.manager import tools as mt
+    from cfd_langgraph.manager.tools import _starter_case_context
+
+    assert (sa.GITHUB_TRIES, sa.GITHUB_WAITS) == (3, (10, 30))
+    answers: List[str] = []           # each try's result in turn; "" is an answer from GitHub
+    calls: List[float] = []
+
+    def fake_try() -> str:
+        calls.append(time.monotonic())
+        return answers.pop(0) if answers else "URLError: no route to host"
+
+    def no_git(*_a: Any, **_k: Any) -> Dict[str, Any]:
+        raise AssertionError("git ran although GitHub cannot be reached")
+
+    cut = {"rc": 128, "stopped": "", "stdout": "", "seconds": 0.1,
+           "stderr": "fatal: unable to access 'https://github.com/o/r.git/': Could not resolve host: github.com"}
+    real_try, real_waits, real_run, real_open = sa._github_try, sa.GITHUB_WAITS, sa.U.run, urllib.request.urlopen
+    sa._github_try, sa.GITHUB_WAITS = fake_try, (0.05, 0.1)
+    of = str(TMP / "of")
+    try:
+        # Three tries, the waits between them; then every call answers at once.
+        study = TMP / "offline_study"
+        study.mkdir()
+        msg = refused(sa.search, "porous multiphase", study_dir=study)
+        assert len(calls) == 3 and calls[1] - calls[0] >= 0.05 and calls[2] - calls[1] >= 0.1, calls
+        assert "could not be reached" in msg and "3 tries" in msg and "shelf_write" in msg, msg
+        assert "from memory and your knowledge of CFD and OpenFOAM" in msg, msg
+        rec = _record(study)
+        assert rec["github"]["state"] == "unreachable" and len(rec["github"]["tries"]) == 3, rec
+        sa.U.run = no_git
+        for fn, args in ((sa.search, ("wave flume",)), (sa.refs, ("https://github.com/o/r", of)),
+                         (sa.fetch, ("offSolver", "https://github.com/o/r", "main", of))):
+            assert "shelf_write" in refused(fn, *args, study_dir=study), fn.__name__
+        sa.U.run = real_run
+        assert len(calls) == 3 and _record(study)["searches"] == [] and _record(study)["downloads"] == []
+
+        # A hiccup: GitHub answers at the second try, and the study goes on.
+        hiccup = TMP / "hiccup_study"
+        (hiccup / "mine").mkdir(parents=True)
+        (hiccup / "mine" / "a.C").write_text("int main() {}\n")
+        calls.clear()
+        answers[:] = ["URLError: timed out", ""]
+        urllib.request.urlopen = lambda request, timeout=0: io.BytesIO(b'{"total_count": 0, "items": []}')
+        assert sa.search("porous", study_dir=hiccup)["ok"]
+        urllib.request.urlopen = real_open
+        assert len(calls) == 2 and sa.github_state(hiccup)["state"] == "reachable"
+        # GitHub answers: a published solver comes first, nothing is written.
+        assert "GitHub can be reached" in refused(sa.write, "mineSolver", "mine", of, study_dir=hiccup)
+        assert len(calls) == 2 and not (sa._root() / "src" / "mineSolver").exists()
+
+        # What counts as an answer, from a server on this machine: any reply
+        # below a server error, a redirect too (not followed); a server
+        # error, garbage, a closed connection or silence does not.
+        import socket
+
+        heard: List[bytes] = []
+
+        def serve(reply: bytes, delay: float = 0.0) -> Any:
+            srv = socket.socket()
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(5)
+
+            def loop() -> None:
+                while True:
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        return
+                    with conn:
+                        heard.append(conn.recv(65536))
+                        time.sleep(delay)
+                        try:
+                            conn.sendall(reply)
+                        except OSError:
+                            pass
+            threading.Thread(target=loop, daemon=True).start()
+            return srv
+
+        def status(code: str, extra: str = "") -> bytes:
+            return f"HTTP/1.1 {code}\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n".encode()
+
+        proxies = {k: os.environ.pop(k) for k in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY",
+                                                  "all_proxy", "ALL_PROXY") if k in os.environ}
+        real_url, real_seconds = sa.GITHUB_URL, sa.GITHUB_TRY_SECONDS
+        sa._github_try, sa.GITHUB_TRY_SECONDS = real_try, 0.5
+        try:
+            for reply, delay, answered in (
+                    (status("200 OK"), 0, True), (status("302 Found", "Location: http://127.0.0.1:9/\r\n"), 0, True),
+                    (status("403 Forbidden"), 0, True), (status("429 Too Many Requests"), 0, True),
+                    (status("503 Service Unavailable"), 0, False), (b"garbage\r\n\r\n", 0, False),
+                    (b"", 0, False), (status("200 OK"), 2.0, False)):
+                srv = serve(reply, delay)
+                sa.GITHUB_URL = f"http://127.0.0.1:{srv.getsockname()[1]}/"
+                try:
+                    got_try = sa._github_try()
+                finally:
+                    srv.close()
+                assert (got_try == "") is answered, (reply, delay, got_try)
+        finally:
+            sa.GITHUB_URL, sa.GITHUB_TRY_SECONDS, sa._github_try = real_url, real_seconds, fake_try
+            os.environ.update(proxies)
+        assert heard[0].startswith(b"HEAD / HTTP/1.1"), heard[0]
+
+        # A search cut off half way is not counted, and GitHub is checked again.
+        torn = TMP / "torn_study"
+        torn.mkdir()
+        calls.clear()
+        answers[:] = ["", "x", "x", "x"]
+
+        def torn_open(request, timeout=0):
+            raise http.client.IncompleteRead(b"{")
+        urllib.request.urlopen = torn_open
+        assert "shelf_write" in refused(sa.search, "porous", study_dir=torn)
+        urllib.request.urlopen = real_open
+        assert len(calls) == 4 and _record(torn)["searches"] == [], (calls, _record(torn))
+
+        # The decision is this run's own: a record the study's scripts could
+        # write does not open shelf_write without the tries.
+        forged = TMP / "forged_study"
+        (forged / "mine").mkdir(parents=True)
+        (forged / "mine" / "a.C").write_text("int main() {}\n")
+        (forged / sa.RECORD_NAME).write_text(json.dumps(
+            {"github": {"state": "unreachable", "tries": [{"result": "x"}] * 3}}))
+        calls.clear()
+        answers[:] = [""]
+        assert "GitHub can be reached" in refused(sa.write, "forgedSolver", "mine", of, study_dir=forged)
+        assert len(calls) == 1
+
+        # One check at a time: three tools at once make three tries in all,
+        # and "cannot be reached" holds for the rest of the run.
+        race = TMP / "race_study"
+        race.mkdir()
+        calls.clear()
+        answers[:] = []
+        verdicts: List[bool] = []
+        threads = [threading.Thread(target=lambda: verdicts.append(sa.reach_github(race))) for _ in range(3)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert verdicts == [False] * 3 and len(calls) == 3, (verdicts, calls)
+        answers[:] = [""]
+        assert sa.reach_github(race, again=True) is False and len(calls) == 3
+        assert _record(race)["github"]["state"] == "unreachable"
+
+        # Two studies: one that has its answer waits for no other's check.
+        slow = TMP / "slow_study"
+        slow.mkdir()
+        sa._github_try = lambda: (time.sleep(0.5), "x")[1]
+        probing = threading.Thread(target=sa.reach_github, args=(slow,))
+        probing.start()
+        time.sleep(0.1)
+        began = time.monotonic()
+        assert sa.reach_github(race) is False and sa.reach_github(race, again=True) is False
+        waited = time.monotonic() - began
+        probing.join()
+        sa._github_try = fake_try
+        assert waited < 0.3 and sa.github_state(slow)["state"] == "unreachable", waited
+
+        # Two re-checks at once: the second takes the first's fresh answer.
+        twice = TMP / "twice_study"
+        twice.mkdir()
+        calls.clear()
+        answers[:] = [""]
+        assert sa.reach_github(twice) is True
+        sa._github_try = lambda: (calls.append(time.monotonic()), time.sleep(0.3), "")[2]
+        threads = [threading.Thread(target=sa.reach_github, args=(twice, True)) for _ in range(2)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        sa._github_try = fake_try
+        assert len(calls) == 2, calls                # the first check and one re-check
+
+        # The readers' copy is the latest answer, even when a slower call writes last.
+        order = TMP / "order_study"
+        order.mkdir()
+        real_update = sa.study_update
+
+        def late(study_dir: Path, change: Any) -> Any:
+            sa._GITHUB[sa._github_key(order)] = {"state": "unreachable", "tries": [], "checked_at": "later"}
+            return real_update(study_dir, change)
+        sa.study_update = late
+        answers[:] = [""]
+        try:
+            assert sa.reach_github(order) is True
+        finally:
+            sa.study_update = real_update
+        assert _record(order)["github"]["checked_at"] == "later", _record(order)
+
+        # The network drops during a download: checked again, three tries,
+        # and the download does not count. While GitHub still answers, it does.
+        for folder, tries, want, counted in (("drop_study", ["", "x", "x", "x"], "shelf_write", 0),
+                                             ("answer_study", ["", ""], "the download failed", 1)):
+            other = TMP / folder
+            other.mkdir()
+            calls.clear()
+            answers[:] = tries
+            sa.U.run = lambda *_a, **_k: dict(cut)
+            msg = refused(sa.fetch, "dropSolver", "https://github.com/o/r", "main", of, study_dir=other)
+            sa.U.run = real_run
+            assert want in msg and len(calls) == len(tries), (folder, msg, calls)
+            assert len(_record(other)["downloads"]) == counted, _record(other)
+
+        # Written from memory, in the study that cannot reach GitHub.
+        src = study / "written" / "memSolver"
+        for rel, text in {"Allwmake": allwmake("memFoam"), "README.md": "# memSolver\n",
+                          "tutorials/double/system/controlDict": CONTROL % "memFoam",
+                          "tutorials/double/constant/value": "21\n"}.items():
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            (src / rel).write_text(text)
+        got = sa.write("memSolver", "written/memSolver", of, study_dir=study)
+        assert got["written"] and got["repo"] == sa.WRITTEN_REPO and got["licenses"] == [sa.WRITTEN_LICENSE], got
+        assert sa.SHA_RE.match(got["commit"]) and got["tutorial_cases"] == ["tutorials/double"], got
+        assert "repo: none" in got["entry_format"] and "shelf_write again" in got["next"], got
+        copy = Path(got["source"])
+        assert os.access(copy / "Allwmake", os.X_OK) and not os.access(copy / "README.md", os.X_OK)
+        assert not os.access(copy / "Allwmake", os.W_OK), "the written source is not read-only"
+        again = sa.write("memSolver", str(src), of, study_dir=study)          # an absolute path too
+        assert again["commit"] == got["commit"] and len(_record(study)["writes"]) == 1
+        entry = entry_yaml("memSolver", sa.WRITTEN_REPO, got["commit"], "memFoam", license=sa.WRITTEN_LICENSE)
+        checks = good_checks().replace("PROG", "memFoam")
+        assert "detected in the source" in refused(
+            sa.add, "memSolver", entry_yaml("memSolver", sa.WRITTEN_REPO, got["commit"], "memFoam"), checks,
+            study_dir=study)
+        assert "already names a solver from none" in refused(
+            sa.add, "memSolver", entry_yaml("memSolver", "https://github.com/o/memSolver", got["commit"], "memFoam",
+                                            license=sa.WRITTEN_LICENSE), checks, study_dir=study)
+        added = sa.add("memSolver", entry, checks, study_dir=study)
+        done = install("memSolver", added["revision"], study)
+        assert done["status"] == "validated" and done["repo"] == sa.WRITTEN_REPO, done["problems"]
+        assert sa.eligibility("memSolver", PROFILE)["usable"]
+
+        # Refused: outside the study, the study itself, links, nothing, a
+        # name a download holds, outside a study.
+        (TMP / "elsewhere").mkdir()
+        (TMP / "elsewhere" / "a.C").write_text("x\n")
+        assert "inside the study" in refused(sa.write, "memB", str(TMP / "elsewhere"), of, study_dir=study)
+        assert "inside the study" in refused(sa.write, "memB", ".", of, study_dir=study)
+        assert "inside the study" in refused(sa.write, "memB", "../elsewhere", of, study_dir=study)
+        assert "is not a folder" in refused(sa.write, "memB", "no/such", of, study_dir=study)
+        (study / "linked").mkdir()
+        (study / "linked" / "x.H").symlink_to(TMP / "elsewhere" / "a.C")
+        assert "not a plain file" in refused(sa.write, "memB", "linked", of, study_dir=study)
+        (study / "empty").mkdir()
+        assert "holds no files" in refused(sa.write, "memB", "empty", of, study_dir=study)
+        # A folder that is a link (as after a swap) is not followed, nor one inside.
+        (study / "swapped").symlink_to(TMP / "elsewhere")
+        assert "is not a folder inside the study" in refused(sa.write, "memB", "swapped", of, study_dir=study)
+        (study / "nest").mkdir()
+        (study / "nest" / "a.C").write_text("x\n")
+        (study / "nest" / "sub").symlink_to(TMP / "elsewhere")
+        assert "sub is not a plain file or folder" in refused(sa.write, "memB", "nest", of, study_dir=study)
+        saved_bytes = sa.WRITE_BYTES
+        sa.WRITE_BYTES = 10                         # bytes counted as they are read
+        try:
+            assert "at most" in refused(sa.write, "memB", "written/memSolver", of, study_dir=study)
+        finally:
+            sa.WRITE_BYTES = saved_bytes
+        (study / "hollow").mkdir()
+        (study / "hollow" / "a.C").write_text("x\n")
+        for i in range(5):
+            (study / "hollow" / f"d{i}").mkdir()
+        saved_files = sa.WRITE_FILES
+        sa.WRITE_FILES = 3                          # empty folders count too
+        try:
+            assert "files and folders" in refused(sa.write, "memB", "hollow", of, study_dir=study)
+        finally:
+            sa.WRITE_FILES = saved_files
+        # The study folder itself is opened from / without following a link.
+        (TMP / "study_link").symlink_to(study)
+        assert "without following a link" in refused(sa._copy_written, TMP / "study_link",
+                                                     Path("written/memSolver"), TMP / "copy_x")
+        assert "already names a solver from" in refused(sa.write, "fakeSolver", "written/memSolver", of,
+                                                         study_dir=study)
+        assert "belongs to a study" in refused(sa.write, "memB", str(src), of)
+
+        # A written solver may take more entry revisions than a download.
+        saved = (sa.MAX_REVISIONS, sa.MAX_WRITTEN_REVISIONS)
+        sa.MAX_REVISIONS, sa.MAX_WRITTEN_REVISIONS = 1, 2       # the study holds one revision
+        try:
+            assert sa.add("memSolver", entry, checks + "\n", study_dir=study)["revision"] == 2
+            assert "used its 1 revisions" in refused(
+                sa.add, "fakeSolver", entry_yaml("fakeSolver", S["repo"], S["commit"], "fakeFoam", summary="Other."),
+                good_checks().replace("PROG", "fakeFoam"), study_dir=study)
+        finally:
+            sa.MAX_REVISIONS, sa.MAX_WRITTEN_REVISIONS = saved
+
+        # The report says the AI system wrote it; the paper carries that sentence.
+        solver = sa.eligibility("memSolver", PROFILE)["solver"]
+        assert sa.note_case_use(case("written_case", "memFoam"), solver, study_dir=study)
+        sentence = sa.disclosure("memSolver", written=True)
+        assert "from memory and its knowledge of CFD and OpenFOAM" in sentence and "not a published code" in sentence
+        assert sa.disclosures(study) == [{"name": "memSolver", "repo": sa.WRITTEN_REPO, "commit": got["commit"],
+                                          "sentence": sentence}]
+        text = sa.provenance(study)
+        for want in ("written for this study by the AI system", "written/memSolver", got["commit"][:12],
+                     "doubled 42 against 42", f'"{sentence}"'):
+            assert want in text, (want, text)
+        assert "repository none" not in text, text
+        (study / "paper").mkdir()
+        tex = study / "paper" / "main.tex"
+        tex.write_text("\\documentclass{article}\\begin{document}\n" + sentence + "\n\\end{document}\n")
+        assert audit._check_agent_solver_disclosure(study) == []
+        tex.write_text("\\documentclass{article}\\begin{document}\nIt was tested.\n\\end{document}\n")
+        failed = audit._check_agent_solver_disclosure(study)
+        assert len(failed) == 1 and "lacks the disclosure sentence" in failed[0] and sentence in failed[0], failed
+        assert "repository" not in failed[0], failed
+        # Ideation and its review are told the AI system wrote it, not that it was downloaded.
+        starter = TMP / "written_starter"
+        (starter / "base" / "system").mkdir(parents=True)
+        (starter / "base" / "system" / "controlDict").write_text(CONTROL % "memFoam")
+        (study / "starter_understanding.json").write_text(json.dumps(
+            {"starter_dir": str(starter), "base_case_path": ["base"]}))
+        context = _starter_case_context(study, of)
+        assert ("memFoam: not part of OpenFOAM 10 (stand-in); from memSolver, a solver the AI system wrote"
+                in context and "not a published code" in context), context
+        assert "downloaded" not in context, context
+
+        # The manager's tools: the GitHub state, the new tool, the way on.
+        calls.clear()
+        built = mt.build_manager_tools(Settings(openfoam_path=of), study)
+        tool = {getattr(f, "__name__", ""): f for group in built.values() if isinstance(group, list) for f in group}
+        listed = tool["shelf_solvers"]()
+        assert listed["github"] == "unreachable" and "shelf_write" in listed["if_none_fits"], listed
+        assert "is not a folder" in tool["shelf_write"]("memC", "nowhere")["error"]
+        assert "shelf_write" in tool["shelf_search"]("porous")["error"] and len(calls) == 0
+        source = (ROOT / "src" / "cfd_langgraph" / "manager" / "tools.py").read_text()
+        assert "write a solver that provides {names} instead, from memory and your knowledge of CFD" in source
+        assert "`shelf_write`" in (ROOT / "src" / "cfd_langgraph" / "manager" / "deep_agent.py").read_text()
+    finally:
+        sa._github_try, sa.GITHUB_WAITS, sa.U.run = real_try, real_waits, real_run
+        urllib.request.urlopen = real_open
 
 
 def test_tampering_after_test() -> None:
@@ -1557,7 +1912,7 @@ def main() -> int:
              test_nested_case_folders, test_study_side, test_missing_solver_not_built, test_disclosure_survives,
              test_review_fixes, test_failed_revision_keeps_current, test_setting_off,
              test_locks, test_second_review_fixes, test_third_review_fixes, test_search_and_refs,
-             test_tampering_after_test,
+             test_no_internet, test_tampering_after_test,
              test_default_shelf_under_home, test_repository_entries_unchanged]
     only = sys.argv[1:]
     failed = 0

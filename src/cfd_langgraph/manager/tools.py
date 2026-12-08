@@ -3541,9 +3541,13 @@ def _starter_case_context(
                     added.setdefault(str(found.get("name")), found)
             for name, found in added.items():
                 programs = ", ".join((found.get("provides") or {}).get("applications") or []) or name
+                origin = ("a solver the AI system wrote for it from memory and its knowledge of CFD and "
+                          "OpenFOAM, because GitHub could not be reached, then built and tested; not a "
+                          "published code" if found.get("repo") == shelf_agent.WRITTEN_REPO else
+                          "a third-party solver the agent downloaded, built and tested for it")
                 lines.append(
-                    f"  {programs}: not part of {profile['label']}; from {name}, a third-party solver the "
-                    f"agent downloaded, built and tested for it ({shelf_agent.LABEL}). Every case that "
+                    f"  {programs}: not part of {profile['label']}; from {name}, {origin} "
+                    f"({shelf_agent.LABEL}). Every case that "
                     "names it runs with it as it is: it is available now, even where the brief, written "
                     "before it was added, says it is not installed.")
     elif base_cases.declared:
@@ -5010,7 +5014,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "validated solver on the shelf provides. Add it with shelf_search, shelf_fetch, shelf_add and "
                 "shelf_install (built and tested in the sandbox; nothing else may build it), then call "
                 "read_starter_folder again with the same folder, or the mesh gate: the starter case is "
-                "tried again then.")
+                "tried again then. If GitHub cannot be reached (the shelf tools say so after three tries), "
+                f"write a solver that provides {names} instead, from memory and your knowledge of CFD and "
+                "OpenFOAM, and add it with shelf_write, shelf_add and shelf_install in the same way.")
 
     def _waiting_for_solver(aligned: Dict[str, Any]) -> Dict[str, Any]:
         """What read_starter_folder adds when a starter case needs a program
@@ -14026,7 +14032,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         and validated with shelf_install; any other status cannot be used.
         agent_solvers_allowed says whether this machine lets the study add a
         solver itself (shelf_search, shelf_refs, shelf_fetch, shelf_add,
-        shelf_install)."""
+        shelf_install; shelf_write when GitHub cannot be reached). github
+        says what this study found when it last tried GitHub."""
         from cfd_langgraph import shelf_agent, solver_shelf, untrusted
         from cfd_langgraph.openfoam_version import get_profile
 
@@ -14035,10 +14042,14 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         out = {"ok": bool(profile.get("ok")), "openfoam": profile.get("label"),
                "agent_solvers_allowed": allowed, "solvers": solver_shelf.status(profile, topic)}
         if allowed:
+            out["github"] = shelf_agent.github_state(out_dir).get("state") or "not tried yet"
             out["if_none_fits"] = ("Search for a published open-source solver before writing one for the "
                                    "study: shelf_search (a few words), shelf_refs (its branches), shelf_fetch, "
                                    "shelf_add, shelf_install. Write a solver for the study only when no "
-                                   "published one can be fetched, built and validated here.")
+                                   "published one can be fetched, built and validated here. If GitHub cannot "
+                                   "be reached (tried three times; the tools say so), write it from memory and "
+                                   "your knowledge of CFD and OpenFOAM and add it with shelf_write, shelf_add "
+                                   "and shelf_install, built and tested like a download.")
         return out
 
     def shelf_search(query: str) -> dict:
@@ -14064,7 +14075,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         from cfd_langgraph import shelf_agent
 
         try:
-            return shelf_agent.refs(repo, settings.openfoam_path)
+            return shelf_agent.refs(repo, settings.openfoam_path, study_dir=out_dir)
         except (shelf_agent.Refused, shelf_agent.Busy) as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -14089,10 +14100,37 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         except (shelf_agent.Refused, shelf_agent.Busy) as exc:
             return {"ok": False, "error": str(exc)}
 
+    def shelf_write(name: str, folder: str) -> dict:
+        """Put a solver you wrote on the shelf, when GitHub cannot be reached
+        from this machine (shelf_search or shelf_fetch says so after three
+        tries) and so no published solver can be downloaded. Write it from
+        memory and your knowledge of CFD and OpenFOAM, for the installed
+        version: its source (Make/files, Make/options, the .C and .H files,
+        an Allwmake that builds it with wmake) and at least one small test
+        case under tutorials/, in a folder inside this study
+        (write_text_file). If a starter case needs a program, the solver
+        provides a program of that name.
+
+        name: a short name of your own for it (a letter, then letters,
+          digits, - or _), not the name of a published project.
+        folder: that folder, inside the study.
+        Stores a read-only copy and returns its id (the build's ref) and the
+        entry format: then shelf_add and shelf_install, as for a download.
+        After a failed build or check, edit the files and call shelf_write
+        again; each version gets its own id. The paper says the AI system
+        wrote it."""
+        from cfd_langgraph import shelf_agent
+
+        try:
+            return shelf_agent.write(name, folder, settings.openfoam_path, study_dir=out_dir)
+        except (shelf_agent.Refused, shelf_agent.Busy) as exc:
+            return {"ok": False, "error": str(exc)}
+
     def shelf_add(name: str, solver_yaml: str, checks_py: str, build_sh: str = "") -> dict:
-        """Add a downloaded solver to the shelf: its entry (solver.yaml) and
-        the checks that decide whether its build may be used (checks.py), in
-        the format shelf_fetch returned. Each check runs one of its tutorials
+        """Add a downloaded (or written) solver to the shelf: its entry
+        (solver.yaml) and the checks that decide whether its build may be
+        used (checks.py), in the format shelf_fetch (or shelf_write)
+        returned. Each check runs one of its tutorials
         and compares a number the solver computes with a reference that does
         not come from the solver (an analytical solution, theory, data shipped
         with it), within a tolerance of at most 10%.
@@ -14299,6 +14337,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             shelf_search,
             shelf_refs,
             shelf_fetch,
+            shelf_write,
             shelf_add,
             shelf_install,
             oed_candidate_status,

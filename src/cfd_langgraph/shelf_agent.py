@@ -33,6 +33,7 @@ import ast
 import fcntl
 import functools
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -42,6 +43,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -62,6 +64,11 @@ LABEL = "added and tested by the agent; not reviewed by a person"
 # taken out (agent_solver_live run_20261206_2158).
 DISCLOSURE = ("{name} was downloaded, built and tested by the AI system that ran this study; "
               "no person reviewed its source code or its tests.")
+# The same for a solver the agent wrote itself because GitHub could not be
+# reached (write): a reader must not take it for the published code.
+WRITTEN_DISCLOSURE = ("{name} was written by the AI system that ran this study, from memory and its knowledge "
+                      "of CFD and OpenFOAM, and built and tested by it; it is not a published code, and no "
+                      "person reviewed its source code or its tests.")
 HOSTS =("github.com", "gitlab.com", "bitbucket.org", "codeberg.org")
 LICENSES = ("GPL-2.0", "GPL-3.0", "LGPL-2.1", "LGPL-3.0", "MIT", "BSD-2-Clause", "BSD-3-Clause",
             "Apache-2.0")
@@ -75,6 +82,23 @@ MAX_REVISIONS = 8                    # entry revisions one study may add; each c
 MAX_DOWNLOADS = 5                    # downloads one study may make
 MAX_SEARCHES = 30                    # repository searches one study may make
 SEARCH_URL = "https://api.github.com/search/repositories"
+# A study tries GitHub this many times, waiting this long between tries,
+# before it decides that GitHub cannot be reached from the machine: a short
+# network hiccup is not a machine without internet. Only then may the agent
+# write a solver itself (write) instead of downloading one.
+GITHUB_URL = "https://github.com/"
+GITHUB_TRIES = 3
+GITHUB_WAITS = (10, 30)              # seconds before the second and the third try
+GITHUB_TRY_SECONDS = 20
+# A solver the agent wrote has no repository: its solver.yaml says so, and
+# its licence is OpenFOAM's, the code it is built against.
+WRITTEN_REPO = "none"
+WRITTEN_LICENSE = "GPL-3.0"
+MAX_WRITES = 12                      # written sources one study may store (each edit is a new one)
+MAX_WRITTEN_REVISIONS = 16           # entry revisions in a study that writes a solver: its own code
+                                     # needs more rounds of build errors than a published one
+WRITE_FILES = 400
+WRITE_BYTES = 20 * 1024 ** 2
 FETCH_BYTES = 2 * 1024 ** 3
 FETCH_SECONDS = 15 * 60
 BUILD_BYTES = 20 * 1024 ** 3
@@ -277,11 +301,12 @@ def study_update(study_dir: Optional[Path], change: Callable[[Dict[str, Any]], A
     """Apply ``change`` to the study's shelf_record.json under its lock;
     returns what ``change`` returns. No study, nothing recorded."""
     if study_dir is None:
-        return change({"searches": [], "downloads": [], "revisions": [], "installs": [], "cases": []})
+        return change({"searches": [], "downloads": [], "writes": [], "revisions": [], "installs": [],
+                       "cases": []})
     with _lock(_study_key(study_dir), wait=60):
         path = Path(study_dir) / RECORD_NAME
         doc = _read_json(path)
-        for key in ("searches", "downloads", "revisions", "installs", "cases"):
+        for key in ("searches", "downloads", "writes", "revisions", "installs", "cases"):
             if not isinstance(doc.get(key), list):
                 doc[key] = []
         out = change(doc)
@@ -513,6 +538,110 @@ def _retry_after(headers: Any) -> int:
     return 60
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is GitHub's answer: it is not followed (a redirect to a
+    place that cannot be reached is not "no internet")."""
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+def _open_no_redirect(request: urllib.request.Request, timeout: float) -> Any:
+    # build_opener keeps the environment's proxy settings, as urlopen does.
+    return urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout)
+
+
+def _github_try() -> str:
+    """'' when GitHub answers, whatever it answers below a server error (a
+    refusal, a redirect or a rate limit is an answer); else why it did not."""
+    request = urllib.request.Request(GITHUB_URL, method="HEAD", headers={"User-Agent": "cfd-scientist-shelf"})
+    try:
+        with _open_no_redirect(request, GITHUB_TRY_SECONDS):
+            return ""
+    except urllib.error.HTTPError as exc:
+        return f"HTTP {exc.code}" if exc.code >= 500 else ""
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        return f"{type(exc).__name__}: {getattr(exc, 'reason', None) or exc}"
+
+
+# What each study found when it tried GitHub, kept in this process only. The
+# copy in the study's shelf_record.json is for its readers and is never read
+# back: a script of the study could write it, and must not open shelf_write
+# without the three tries.
+_GITHUB: Dict[str, Dict[str, Any]] = {}
+_GITHUB_LOCKS: Dict[str, threading.Lock] = {}  # one check at a time, per study
+_GITHUB_LOCKS_GUARD = threading.Lock()
+
+
+def _github_key(study_dir: Optional[Path]) -> str:
+    return str(Path(study_dir).resolve()) if study_dir is not None else ""
+
+
+def _github_lock(key: str) -> threading.Lock:
+    with _GITHUB_LOCKS_GUARD:
+        return _GITHUB_LOCKS.setdefault(key, threading.Lock())
+
+
+def github_state(study_dir: Optional[Path]) -> Dict[str, Any]:
+    """What this run of the study found when it tried GitHub ({"state":
+    "reachable" or "unreachable", "tries": [...]}), or {} before it has."""
+    return dict(_GITHUB.get(_github_key(study_dir)) or {})
+
+
+def reach_github(study_dir: Optional[Path], again: bool = False) -> bool:
+    """Whether GitHub can be reached from this machine. The first time a
+    study needs it (or ``again``, after a call to it failed), it is tried up
+    to GITHUB_TRIES times, GITHUB_WAITS apart, one check at a time. Once it
+    could not be reached, that holds for the rest of the run, so the study
+    waits only once; a resumed study tries again."""
+    key = _github_key(study_dir)
+    before = _GITHUB.get(key)
+    if before and (before["state"] == "unreachable" or not again):
+        return before["state"] == "reachable"    # decided: no wait behind a check
+    with _github_lock(key):
+        known = _GITHUB.get(key) or {}
+        # Decided while this call waited (another call checked): that answer.
+        if known.get("state") == "unreachable" or (known and (not again or known is not before)):
+            return known["state"] == "reachable"
+        tries: List[Dict[str, str]] = []
+        for i in range(GITHUB_TRIES):
+            if i:
+                time.sleep(GITHUB_WAITS[min(i - 1, len(GITHUB_WAITS) - 1)])
+            why = _github_try()
+            tries.append({"at": _now(), "result": why or "answered"})
+            if not why:
+                break
+        state = {"state": "unreachable" if tries[-1]["result"] != "answered" else "reachable",
+                 "tries": tries, "checked_at": _now()}
+        _GITHUB[key] = state
+    if study_dir is not None:
+        try:
+            # The latest answer, read under the record's lock: a slower call
+            # does not write an older one over it.
+            study_update(study_dir, lambda doc: doc.update(github=_GITHUB.get(key) or state))
+        except (Busy, OSError, ValueError):
+            pass                                 # only the readers' copy is missing
+    return state["state"] == "reachable"
+
+
+def offline_message(study_dir: Optional[Path]) -> str:
+    """What the search and download tools answer once GitHub could not be
+    reached: how to write the solver instead."""
+    tries = github_state(study_dir).get("tries") or []
+    last = f"; last: {tries[-1].get('result')}" if tries else ""
+    return (f"GitHub could not be reached from this machine ({len(tries) or GITHUB_TRIES} tries{last}), so this "
+            "study cannot search for or download a solver. Write it instead, from memory and your knowledge of "
+            "CFD and OpenFOAM: its source (Make/files, Make/options, the .C and .H files, an Allwmake) and at "
+            "least one small test case under tutorials/, in a folder inside the study (write_text_file), then "
+            "call shelf_write(name, folder). It is then added, built and tested like a downloaded solver "
+            "(shelf_add, shelf_install), and the paper says the AI system wrote it.")
+
+
+def _require_github(study_dir: Optional[Path]) -> None:
+    if not reach_github(study_dir):
+        raise Refused(offline_message(study_dir))
+
+
 def search(query: str, study_dir: Optional[Path] = None, limit: int = 10) -> Dict[str, Any]:
     """Public github.com repositories whose name, description, topics or
     README hold every word of ``query``, best match first: candidates for
@@ -522,6 +651,7 @@ def search(query: str, study_dir: Optional[Path] = None, limit: int = 10) -> Dic
     words = " ".join(str(query or "").split())
     if not words or len(words) > 120 or not re.fullmatch(r"[A-Za-z0-9 _.+-]+", words):
         raise Refused("give a few words (letters, digits, spaces, _ . + -; at most 120 characters)")
+    _require_github(study_dir)
     item = {"query": words, "at_ns": time.time_ns()}
     _reserve(study_dir, "searches", MAX_SEARCHES, item)
     limit = max(1, min(int(limit), 20))
@@ -532,15 +662,17 @@ def search(query: str, study_dir: Optional[Path] = None, limit: int = 10) -> Dic
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             doc = json.loads(response.read(4_000_000))
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         # A search that got no answer does not count against the study.
         study_update(study_dir, lambda d: d["searches"].remove(
             next(x for x in d["searches"] if x.get("at_ns") == item["at_ns"])))
         if isinstance(exc, urllib.error.HTTPError) and exc.code in (403, 429):
             raise Refused(f"GitHub's search is rate limited (10 searches a minute without a login); wait "
                           f"{_retry_after(exc.headers)} s before searching again") from None
-        if isinstance(exc, urllib.error.HTTPError):
+        if isinstance(exc, urllib.error.HTTPError) and exc.code < 500:
             raise Refused(f"GitHub's search failed (HTTP {exc.code})") from None
+        if not reach_github(study_dir, again=True):
+            raise Refused(offline_message(study_dir)) from None
         raise Refused(f"GitHub's search could not be reached: {exc}") from None
     results = []
     for item in (doc.get("items") if isinstance(doc, dict) else None) or []:
@@ -566,13 +698,16 @@ def search(query: str, study_dir: Optional[Path] = None, limit: int = 10) -> Dic
                     "license_reported is GitHub's guess; shelf_fetch reads the licence files.")}
 
 
-def refs(repo: str, openfoam_path: str = "") -> Dict[str, Any]:
+def refs(repo: str, openfoam_path: str = "", study_dir: Optional[Path] = None) -> Dict[str, Any]:
     """The branches and tags of ``repo`` (git ls-remote, run in the sandbox
     with network), to choose the one made for the installed OpenFOAM."""
     from cfd_langgraph.openfoam_version import get_profile
 
     _require_on()
     canonical = canonical_repo(repo)
+    online = not canonical.startswith("file:")
+    if online:
+        _require_github(study_dir)
     profile = get_profile(openfoam_path)
     ro = [Path(urllib.parse.urlsplit(canonical).path)] if canonical.startswith("file:") else []
     _root().mkdir(parents=True, exist_ok=True)
@@ -584,6 +719,8 @@ def refs(repo: str, openfoam_path: str = "") -> Dict[str, Any]:
     finally:
         _remove(tmp)
     if out["rc"] != 0:
+        if online and not reach_github(study_dir, again=True):
+            raise Refused(offline_message(study_dir))
         raise Refused(f"the repository could not be listed ({out['stopped'] or 'exit ' + str(out['rc'])}): "
                       f"{out['stderr'][-500:].strip()}")
     branches, tags = [], []
@@ -602,6 +739,10 @@ def refs(repo: str, openfoam_path: str = "") -> Dict[str, Any]:
                    "or of-10 for OpenFOAM 10; else read the README), then shelf_fetch(name, repo, ref)."}
 
 
+class _DownloadFailed(Refused):
+    """git could not fetch: the network, or a repository or ref that is not there."""
+
+
 def fetch(name: str, repo: str, ref: str, openfoam_path: str = "",
           study_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Download ``repo`` at ``ref`` into src/<name>/<commit>/, read-only.
@@ -616,15 +757,27 @@ def fetch(name: str, repo: str, ref: str, openfoam_path: str = "",
     profile = get_profile(openfoam_path)
     if not profile.get("ok"):
         raise Refused("the OpenFOAM installation could not be read")
+    online = not canonical.startswith("file:")
+    if online:
+        _require_github(study_dir)
     with _lock(_name_key(name), busy=_busy_message(name, profile)):
         with _lock("registry", wait=60):
             _claim_name(name, canonical)
-        _reserve(study_dir, "downloads", MAX_DOWNLOADS, {"name": name, "repo": canonical, "ref": ref})
+        item = {"name": name, "repo": canonical, "ref": ref, "at_ns": time.time_ns()}
+        _reserve(study_dir, "downloads", MAX_DOWNLOADS, item)
         folder = _root() / "src" / name
         folder.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=".fetch-", dir=str(folder)))
         try:
             return _fetch_into(name, canonical, ref, profile, tmp)
+        except _DownloadFailed:
+            if online and not reach_github(study_dir, again=True):
+                # Cut off from GitHub: the download does not count against
+                # the study, and the agent is told how to go on without it.
+                study_update(study_dir, lambda d: d["downloads"].remove(
+                    next(x for x in d["downloads"] if x.get("at_ns") == item["at_ns"])))
+                raise Refused(offline_message(study_dir)) from None
+            raise
         finally:
             _remove(tmp)
 
@@ -641,8 +794,8 @@ def _fetch_into(name: str, canonical: str, ref: str, profile: Dict[str, Any], tm
     out = U.run(U.shell(first), workdir=tmp, timeout=FETCH_SECONDS, rw=[tmp], ro=ro, network=True,
                 env={**_GIT_ENV, "URL": _git_url(canonical), "REF": ref}, storage={tmp: FETCH_BYTES})
     if out["rc"] != 0:
-        raise Refused(f"the download failed ({out['stopped'] or 'exit ' + str(out['rc'])}): "
-                      f"{out['stderr'][-800:].strip()}")
+        raise _DownloadFailed(f"the download failed ({out['stopped'] or 'exit ' + str(out['rc'])}): "
+                              f"{out['stderr'][-800:].strip()}")
     commit, modules = "", {}
     for line in out["stdout"].splitlines():
         if line.startswith("@@COMMIT "):
@@ -711,8 +864,8 @@ def _fetch_submodules(canonical: str, modules: Dict[str, Dict[str, str]], tmp: P
                 env={**_GIT_ENV, "MODULES": "\n".join(f"{p}\t{u}" for p, u in wanted)},
                 storage={tmp: FETCH_BYTES})
     if out["rc"] != 0:
-        raise Refused(f"a submodule download failed ({out['stopped'] or 'exit ' + str(out['rc'])}): "
-                      f"{out['stderr'][-600:].strip()}")
+        raise _DownloadFailed(f"a submodule download failed ({out['stopped'] or 'exit ' + str(out['rc'])}): "
+                              f"{out['stderr'][-600:].strip()}")
     urls = dict(wanted)
     got = []
     for line in out["stdout"].splitlines():
@@ -735,20 +888,33 @@ def describe_fetch(name: str, commit: str) -> Dict[str, Any]:
             break
     of = rec.get("openfoam") or {}
     licenses = rec.get("licenses") or []
-    return {
+    written = bool(rec.get("written"))
+    out = {
         "ok": True, "name": name, "repo": rec.get("repo"), "commit": commit, "source": str(src),
         "submodules": rec.get("submodules") or [], "licenses": licenses,
         "license_ok": any(lic in LICENSES for lic in licenses),
         "openfoam": {"fork": of.get("fork"), "version": of.get("version"), "label": of.get("label")},
         "tutorial_cases": _tutorial_cases(src)[:120], "readme_head": readme,
-        "entry_format": entry_template(name, rec.get("repo", ""), commit, of, licenses),
+        "entry_format": entry_template(name, rec.get("repo", ""), commit, of, licenses, written),
         "next": ("Read the source (its README, build script and tutorials) under the source folder, then "
                  f"call shelf_add(name={name!r}, solver_yaml=..., checks_py=...) with an entry in this format."),
     }
+    if written:
+        out["written"] = True
+        out["next"] = (f"Call shelf_add(name={name!r}, solver_yaml=..., checks_py=...) with an entry in this "
+                       f"format (repo: {WRITTEN_REPO}, license: {WRITTEN_LICENSE}, ref: {commit}), then "
+                       "shelf_install. To fix the source after a failed build or check, edit the files in "
+                       f"{rec.get('folder')} and call shelf_write again: each version gets its own ref.")
+    return out
 
 
-def entry_template(name: str, repo: str, commit: str, of: Dict[str, Any], licenses: List[str]) -> str:
+def entry_template(name: str, repo: str, commit: str, of: Dict[str, Any], licenses: List[str],
+                   written: bool = False) -> str:
     lic = licenses[0] if licenses else "GPL-3.0"
+    repo_line = f"repo: {repo}" + ("                                      # written by the agent: no "
+                                   "published source" if written else "")
+    lic_note = ("the licence of OpenFOAM, which it is built against" if written
+                else f"one detected in the source: {', '.join(licenses) or 'none'}")
     return f"""\
 solver.yaml (exactly these fields; nothing else is accepted):
 
@@ -756,8 +922,8 @@ name: {name}
 summary: >-
   One or two sentences: what the solver computes.
 domains: [example physics, example regime]     # words a study topic would use
-repo: {repo}
-license: {lic}                                  # one detected in the source: {', '.join(licenses) or 'none'}
+{repo_line}
+license: {lic}                                  # {lic_note}
 builds:
   - fork: {of.get('fork')}
     versions: ["{of.get('version')}"]
@@ -820,6 +986,173 @@ Rules:
 
 
 # --------------------------------------------------------------------------- #
+# A source the agent wrote, when GitHub cannot be reached                       #
+# --------------------------------------------------------------------------- #
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_path_nofollow(path: Path) -> int:
+    """A handle on the folder ``path`` (absolute), opened from / one part at
+    a time without following a link: a folder on it swapped for a link is
+    refused (OSError), not followed."""
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", os.O_PATH | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _copy_written(study: Path, rel: Path, dest: Path) -> None:
+    """The plain files and folders of study/rel into ``dest``. Every folder
+    and file is opened from its parent without following a link, so one
+    swapped for a link while this runs is refused, not followed (the study
+    folder too, from /); at most WRITE_FILES files and folders and
+    WRITE_BYTES bytes, counted as they are met and read. A file that starts
+    with #! may run."""
+    try:
+        fd = _open_path_nofollow(study)
+    except OSError:
+        raise Refused(f"the study folder {study} could not be opened without following a link") from None
+    try:
+        for part in rel.parts:
+            try:
+                child = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError:
+                raise Refused(f"{rel} is not a folder inside the study (links are not followed)") from None
+            os.close(fd)
+            fd = child
+        _copy_dir(fd, dest, Path(), {"files": 0, "bytes": 0})
+    finally:
+        os.close(fd)
+
+
+def _too_big() -> Refused:
+    return Refused(f"a written solver holds at most {WRITE_FILES} files and folders and "
+                   f"{WRITE_BYTES // 1024 ** 2} MB")
+
+
+def _copy_dir(fd: int, dest: Path, rel: Path, used: Dict[str, int]) -> None:
+    if len(rel.parts) > 20:
+        raise Refused("the source's folders go more than 20 levels deep")
+    (dest / rel).mkdir(parents=True, exist_ok=True)
+    with os.scandir(fd) as entries:          # read as it goes, not listed whole first
+        names = []
+        for entry in entries:
+            used["files"] += 1                   # every file and folder counts
+            if used["files"] > WRITE_FILES:
+                raise _too_big()
+            names.append(entry.name)
+    for name in names:
+        mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+        if stat.S_ISDIR(mode):
+            try:
+                child = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            except OSError:
+                raise Refused(f"{rel / name} is not a plain folder (links are not taken)") from None
+            try:
+                _copy_dir(child, dest, rel / name, used)
+            finally:
+                os.close(child)
+            continue
+        if not stat.S_ISREG(mode):
+            raise Refused(f"{rel / name} is not a plain file or folder (links are not taken)")
+        try:
+            handle = os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb")
+        except OSError:
+            raise Refused(f"{rel / name} is not a plain file (links are not taken)") from None
+        with handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise Refused(f"{rel / name} is not a plain file")
+            data = handle.read(max(0, WRITE_BYTES - used["bytes"]) + 1)
+        used["bytes"] += len(data)
+        if used["bytes"] > WRITE_BYTES:
+            raise _too_big()
+        target = dest / rel / name
+        target.write_bytes(data)
+        os.chmod(target, 0o755 if data[:2] == b"#!" else 0o644)
+
+
+def write(name: str, folder: str, openfoam_path: str = "", study_dir: Optional[Path] = None) -> Dict[str, Any]:
+    """Store a solver the agent wrote, from memory and its knowledge of CFD
+    and OpenFOAM, as a download is stored: read-only, under an id made from
+    its files, src/<name>/<id>/. Allowed only once GitHub could not be
+    reached (reach_github: GITHUB_TRIES tries); a published solver comes
+    first. The same files again return the same id. It is then added,
+    built and tested like a download (add, install)."""
+    from cfd_langgraph.openfoam_version import get_profile
+
+    _require_on()
+    check_name(name)
+    if study_dir is None:
+        raise Refused("a written solver belongs to a study, and there is none here")
+    if reach_github(study_dir):
+        raise Refused("GitHub can be reached from here, so a published solver comes first: find one with "
+                      "shelf_search and shelf_refs and download it with shelf_fetch. A solver is written here "
+                      "only when GitHub cannot be reached.")
+    # Where the folder is, by its name: inside the study, not the study
+    # itself. _copy_written then opens it part by part without following a
+    # link, so what is copied is what is there now. The study's own path is
+    # resolved first: a run folder reached through a link (/work on another
+    # disk, say) is common. "Inside the study" keeps the copy tidy; it is no
+    # wall against the agent, which can save any file it can read into the
+    # study anyway, and the source is built and tested in the sandbox.
+    study = Path(study_dir).resolve()
+    raw = str(folder or "").strip()
+    src = Path(os.path.normpath(Path(raw).expanduser() if Path(raw).expanduser().is_absolute()
+                                else study / raw)) if raw else study
+    rel_path = None
+    for base in (study, Path(os.path.normpath(Path(study_dir).absolute()))):
+        try:
+            rel_path = src.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if not raw or rel_path is None or rel_path == Path("."):
+        raise Refused(f"the source must be in a folder inside the study ({study}), not the study itself")
+    profile = get_profile(openfoam_path)
+    if not profile.get("ok"):
+        raise Refused("the OpenFOAM installation could not be read")
+    rel = str(rel_path)
+    with _lock(_name_key(name), busy=_busy_message(name, profile)):
+        with _lock("registry", wait=60):
+            _claim_name(name, WRITTEN_REPO)
+        base = _root() / "src" / name
+        base.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=".write-", dir=str(base)))
+        try:
+            _copy_written(study, rel_path, tmp / "src")
+            problems = U.scan_tree(tmp / "src")
+            if problems:
+                raise Refused("the source holds what a source may not: " + "; ".join(problems[:5]))
+            files = U.manifest(tmp / "src")
+            if not files:
+                raise Refused(f"{folder!r} holds no files")
+            commit = U.digest(files)[:40]
+            dest = snapshot_dir(name, commit)
+            if dest.is_dir() and not fetch_record(name, commit):
+                _remove(dest)                    # cut short by a crash; the name lock is held
+            if not dest.is_dir():
+                _reserve(study_dir, "writes", MAX_WRITES, {"name": name, "id": commit, "folder": rel})
+                os.rename(tmp / "src", dest)
+                U.seal(dest)
+                _write_json(base / f"{commit}.fetch.json", {
+                    "name": name, "repo": WRITTEN_REPO, "written": True, "ref": "written", "commit": commit,
+                    "folder": rel, "submodules": [], "licenses": [WRITTEN_LICENSE],
+                    "openfoam": {k: profile.get(k) for k in ("fork", "version", "label", "project_dir")},
+                    "files": len(files), "manifest_sha256": U.digest(files), "fetched_at": _now()})
+        finally:
+            _remove(tmp)
+    return describe_fetch(name, commit)
+
+
+# --------------------------------------------------------------------------- #
 # The entry: solver.yaml and checks.py, checked as data                         #
 # --------------------------------------------------------------------------- #
 
@@ -858,7 +1191,10 @@ def check_entry(doc: Any, name: str, source: Path, fetched: Dict[str, Any]) -> D
     domains = _strings(doc["domains"], "domains", allow_empty=False)
     if len(domains) > 20 or any(len(d) > 80 for d in domains):
         raise Refused("domains: at most 20, each at most 80 characters")
-    if canonical_repo(doc["repo"]) != fetched.get("repo"):
+    if fetched.get("written"):
+        if doc["repo"] != WRITTEN_REPO:
+            raise Refused(f"repo must be {WRITTEN_REPO}: this solver was written here, not downloaded")
+    elif canonical_repo(doc["repo"]) != fetched.get("repo"):
         raise Refused(f"repo must be the address that was fetched, {fetched.get('repo')}")
     if doc["license"] not in (fetched.get("licenses") or []):
         raise Refused(f"license must be one detected in the source: {fetched.get('licenses') or 'none'}")
@@ -1166,12 +1502,12 @@ def add(name: str, solver_yaml: str, checks_py: str, build_sh: str = "",
     builds = doc.get("builds")
     commit = str(builds[0].get("ref", "")) if isinstance(builds, list) and builds and isinstance(builds[0], dict) else ""
     with _lock("registry", wait=60):
-        repo = canonical_repo(doc.get("repo"))
+        repo = WRITTEN_REPO if doc.get("repo") == WRITTEN_REPO else canonical_repo(doc.get("repo"))
         _claim_name(name, repo)
         fetched = fetch_record(name, commit)
         if not fetched:
-            raise Refused(f"no download of {name} at {commit or '(no ref)'}: call shelf_fetch first and use "
-                          "the commit it returns as the build's ref")
+            raise Refused(f"no download of {name} at {commit or '(no ref)'}: call shelf_fetch (or, when GitHub "
+                          "cannot be reached, shelf_write) first and use the commit it returns as the build's ref")
         source = snapshot_dir(name, commit)
         check_entry(doc, name, source, fetched)
         checks = parse_checks(checks_py, source)
@@ -1190,7 +1526,8 @@ def add(name: str, solver_yaml: str, checks_py: str, build_sh: str = "",
                 return {**summary, "revision": n, "reused": True,
                         "next": f"shelf_install(name={name!r}, revision={n})"}
         n = (max(_revisions(name)) + 1) if _revisions(name) else 1
-        _reserve(study_dir, "revisions", MAX_REVISIONS, {"name": name, "revision": n, "files": hashes})
+        _reserve(study_dir, "revisions", MAX_WRITTEN_REVISIONS if fetched.get("written") else MAX_REVISIONS,
+                 {"name": name, "revision": n, "files": hashes})
         folder = registry_dir(name)
         folder.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=".rev-", dir=str(folder)))
@@ -2145,8 +2482,8 @@ def _check_summary(checks: Any, limit: int = 4) -> List[Dict[str, Any]]:
     return out
 
 
-def disclosure(name: str) -> str:
-    return DISCLOSURE.format(name=name)
+def disclosure(name: str, written: bool = False) -> str:
+    return (WRITTEN_DISCLOSURE if written else DISCLOSURE).format(name=name)
 
 
 def _used(study_dir: Optional[Path]) -> List[Dict[str, Any]]:
@@ -2162,8 +2499,9 @@ def disclosures(study_dir: Optional[Path]) -> List[Dict[str, str]]:
     seen: Dict[Tuple[str, str], Dict[str, str]] = {}
     for c in _used(study_dir):
         key = (str(c["solver"]), str(c.get("commit") or ""))
-        seen.setdefault(key, {"name": key[0], "repo": str(c.get("repo") or ""), "commit": key[1],
-                              "sentence": disclosure(key[0])})
+        repo = str(c.get("repo") or "")
+        seen.setdefault(key, {"name": key[0], "repo": repo, "commit": key[1],
+                              "sentence": disclosure(key[0], repo == WRITTEN_REPO)})
     return list(seen.values())
 
 
@@ -2183,8 +2521,16 @@ def provenance(study_dir: Optional[Path]) -> str:
         latest = mine[-1]
         licence = f", licence {latest['license']}" if latest.get("license") else ""
         used_by = sorted({Path(str(c.get("case") or "")).name for c in mine})
-        lines.append(f"- {d['name']}: repository {d['repo']}, commit {d['commit']}{licence}; "
-                     f"cases run with it: {', '.join(used_by)}.")
+        if d["repo"] == WRITTEN_REPO:
+            folder = fetch_record(d["name"], d["commit"]).get("folder")
+            where = f"its source is in the study folder {folder}, " if folder else ""
+            lines.append(f"- {d['name']}: written for this study by the AI system, from memory and its knowledge "
+                         f"of CFD and OpenFOAM, because GitHub could not be reached; not a published code "
+                         f"({where}source id {d['commit'][:12]}{licence}); cases run with it: "
+                         f"{', '.join(used_by)}.")
+        else:
+            lines.append(f"- {d['name']}: repository {d['repo']}, commit {d['commit']}{licence}; "
+                         f"cases run with it: {', '.join(used_by)}.")
         # Builds of one commit may have passed different tests: each build's
         # tests go with the cases that ran with it.
         builds: Dict[str, Tuple[List[Dict[str, Any]], set]] = {}

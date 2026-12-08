@@ -96,6 +96,10 @@ Sequence for a standard study:
    when the approved hypothesis proposes writing one: the hypothesis fixes what is studied,
    not which solver runs it. Write a solver for the study only when no published one can be
    fetched, built and validated here, and say in the requirements why.
+   If GitHub cannot be reached from this machine (the shelf tools try it three times and then
+   say so), write the solver from memory and your knowledge of CFD and OpenFOAM, with a small
+   test case, in a folder of the study, and put it on the shelf with `shelf_write`; then
+   `shelf_add` and `shelf_install` it as above, and use it only if it reports `usable: true`.
    If the study puts a neural network inside the solver -- one trained through the
    solver's adjoint (DAFoam's regressionModel) or a trained PyTorch network evaluated in a
    case -- give the network's side to the `task` tool with subagent_type="nn-coupler":
@@ -375,13 +379,13 @@ _TOOLS_NOT_FOR_MODE = {
         "propose_and_rank_hypotheses", "advance_with_approved_hypotheses",
         "generate_case_requirements", "run_mesh_gate", "interpret_case", "analyze_all_cases",
         "restore_last_success", "write_paper", "task", "shelf_solvers", "shelf_install",
-        "shelf_search", "shelf_refs", "shelf_fetch", "shelf_add",
+        "shelf_search", "shelf_refs", "shelf_fetch", "shelf_write", "shelf_add",
         "nn_export", "nn_from_dafoam", "nn_check_parity", "nn_check_case", "nn_coded_entries",
     },
     "surrogate": _IMPL_TOOLS | {
         "generate_case_requirements", "run_mesh_gate", "oed_prepare_baseline",
         "interpret_case", "analyze_all_cases", "restore_last_success", "write_paper", "shelf_solvers",
-        "shelf_install", "shelf_search", "shelf_refs", "shelf_fetch", "shelf_add",
+        "shelf_install", "shelf_search", "shelf_refs", "shelf_fetch", "shelf_write", "shelf_add",
         "nn_export", "nn_from_dafoam", "nn_check_parity", "nn_check_case", "nn_coded_entries",
     },
     "solver": set(_IMPL_TOOLS),

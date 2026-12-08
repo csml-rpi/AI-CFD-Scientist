@@ -113,7 +113,8 @@ def build_planner_payload(
     added = provenance(Path(run_dir))
     if added:
         parts.insert(1, "\nSOLVERS THE AI SYSTEM ADDED TO RUN THIS STUDY (a required disclosure, not "
-                        "pipeline detail: the methods name each one's repository and commit, give the "
-                        "test it passed before use, and carry its sentence word for word; keep all of "
+                        "pipeline detail: the methods name each one's repository and commit, or say that "
+                        "the AI system wrote it, give the test it passed before use, and carry its "
+                        "sentence word for word; keep all of "
                         f"this through every revision):\n{added}\n")
     return "\n".join(parts)

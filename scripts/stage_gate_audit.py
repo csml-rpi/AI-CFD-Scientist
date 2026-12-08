@@ -2513,9 +2513,20 @@ def _check_agent_solver_disclosure(out_dir: Path) -> List[str]:
         return [f"H36 agent_solver_disclosed=unknown: the study's solver record could not be read ({exc})"]
     if not added:
         return []
+    from cfd_langgraph.shelf_agent import WRITTEN_REPO
+
     plain = _latex_plain(_tex_text(tex, as_compiled=True))
     failures = []
     for d in added:
+        if d["repo"] == WRITTEN_REPO:
+            # Written by the AI system because GitHub could not be reached:
+            # no repository or commit to name; the sentence says what it is.
+            if not _says(plain, _latex_plain(d["sentence"]), "[a-z0-9_-]"):
+                failures.append(
+                    f"H36 agent_solver_disclosed=false: paper/main.tex lacks the disclosure sentence for "
+                    f"{d['name']}, a solver the AI system wrote and no person reviewed. The methods must "
+                    f"carry, word for word: \"{d['sentence']}\"")
+            continue
         repo = re.sub(r"^[a-z]+://[^/]+/", "", d["repo"].lower()).removesuffix(".git").strip("/")
         missing = [what for what, found in (
             # o/r.git is o/r; o/r.v2 and o/r2 are other repositories

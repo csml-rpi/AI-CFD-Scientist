@@ -315,13 +315,49 @@ installed. Without it the agent cannot fetch, build or test anything, and it say
 
 No person approves any step. You can still step in at any time with Esc or Ctrl-C.
 
+### No internet
+
+Some machines reach the model but not the internet: a cluster node behind a firewall, say.
+
+- **Three tries first.** The first time a study needs GitHub, it tries it up to three times,
+  10 s and then 30 s apart, one check at a time. Any reply from GitHub counts, even a refusal
+  or a redirect; no reply or a server error does not. The answer holds for the rest of the
+  run, so the study waits only once. It is held by the running program, not read back from a
+  file the study's own scripts could change; `shelf_record.json` keeps a copy for readers. A
+  resumed study tries again.
+- **Then it says so at once.** When all three tries fail, the search, the branch listing and
+  the download answer straight away that GitHub cannot be reached, and say what to do instead.
+  A download that the network cuts off is checked the same way, and then it does not count
+  against the study's 5 downloads.
+- **The agent writes the solver.** It writes it from memory and its knowledge of CFD and
+  OpenFOAM: the source and at least one small test case, in a folder of the study.
+  `shelf_write` copies that folder onto the shelf, read-only, like a download. From there it
+  is added, built and tested exactly like a downloaded solver. Its entry says `repo: none` and
+  `license: GPL-3.0`, the licence of OpenFOAM, which it is built against.
+- **Only as a fallback.** `shelf_write` works only after the three failed tries. While GitHub
+  answers, a published solver comes first.
+- **Starter cases too.** A starter case that needs a missing program gets the same way out:
+  the agent writes a solver that provides that program, and the case is tried again.
+- **The paper says who wrote it.** It carries a different fixed sentence: "*name* was written
+  by the AI system that ran this study, from memory and its knowledge of CFD and OpenFOAM, and
+  built and tested by it; it is not a published code, and no person reviewed its source code
+  or its tests." The final audit checks for that sentence (H36). There is no repository or
+  commit to name.
+- **Limits.** A study may store 12 written versions of a solver, and, once it writes one, 16
+  entry revisions in all: its own code usually needs more rounds of build errors.
+- **Not under a name the repository's solvers hold.** A written solver cannot provide a program
+  that one of the solver entries in `solvers/` provides (`olaFlow`, say), even when that entry
+  is not installed. Without internet, a starter case that runs such a program stays blocked;
+  the study can still run cases of its own with a written solver under another name.
+
 ### What is protected
 
 - **Fetch, build and test run in a sandbox.** They see only what they need: the system
   programs, OpenFOAM, Python and their own folders. Your other files, your API keys and your
   environment stay hidden. They cannot write outside their own folders and a private `/tmp`.
   Only the fetch and the branch listing (`shelf_refs`, also sandboxed) can reach the network;
-  the search is a plain request to GitHub's API. Time and disk limits stop a job that runs away; the
+  the search is a plain request to GitHub's API, and the check that GitHub can be reached a
+  plain request to github.com. Time and disk limits stop a job that runs away; the
   disk limits also count `/tmp`, sparse files and deleted files that are still open.
 - **Tested files are sealed.** After the test, the entry and the build are made read-only and
   fingerprinted. Any later change makes the solver unusable until it is tested again.
@@ -345,8 +381,9 @@ No person approves any step. You can still step in at any time with Esc or Ctrl-
   cannot be written, the case does not get the solver. The analysis and the paper say which
   solver was used, from which repository and commit, and which tests it passed. The paper
   carries one fixed sentence for it: "*name* was downloaded, built and tested by the AI system
-  that ran this study; no person reviewed its source code or its tests." The paper reviewer is
-  told to keep that sentence, and the final audit fails a paper without it (check H36).
+  that ran this study; no person reviewed its source code or its tests." (A solver the agent
+  wrote has its own sentence; see [No internet](#no-internet).) The paper reviewer is told to
+  keep that sentence, and the final audit fails a paper without it (check H36).
 
 ### Remaining risk
 
@@ -356,6 +393,10 @@ No person approves any step. You can still step in at any time with Esc or Ctrl-
   starter is checked, like a study case's, with any change the porting agent made to it.
 - **Checks can be weak.** Passing shows that the solver reproduces a few known answers. It does
   not show that it is right for your problem.
+- **A written solver is the agent's own code.** It is not the published project, even when it
+  provides a program of the same name. Its checks are all that stands behind it.
+- **No internet is decided once per run.** A study that found GitHub unreachable does not try
+  again later in that run, even if the network comes back. Resuming it tries again.
 - **No sandbox is perfect.** A bug in the kernel or in bubblewrap could let code out.
 
 ### Guidelines

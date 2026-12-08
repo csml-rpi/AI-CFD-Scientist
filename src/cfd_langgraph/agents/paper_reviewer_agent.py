@@ -105,7 +105,8 @@ class PaperReviewerAgent:
         if required:
             system = system + (
                 "\n\nREQUIRED DISCLOSURES -- the paper must carry each of these sentences word for word, "
-                "in its methods, beside the solver's repository and commit:\n"
+                "in its methods, beside the solver's repository and commit (or the note that the AI "
+                "system wrote it):\n"
                 + "\n".join(f"- {s}" for s in required).replace("{", "{{").replace("}", "}}")
                 + "\nThey are not pipeline detail: never ask to remove, shorten or reword them, and do "
                 "not lower the score for them. If one is missing, ask for it to be added.")
