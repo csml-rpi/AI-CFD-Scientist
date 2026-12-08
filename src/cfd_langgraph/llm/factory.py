@@ -20,6 +20,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_openai import ChatOpenAI
 from pydantic import PrivateAttr
 
+from cfd_langgraph.llm import agent_models as _agent_models
 from cfd_langgraph.llm.token_stats import (
     TOKEN_STATS_HANDLER as _SHARED_TOKEN_HANDLER,
     TokenStatsCallbackHandler,
@@ -1319,15 +1320,6 @@ def create_langchain_llm(
     agent_graph: str = "",
 ) -> Any:
     m = (model or "").strip()
-    effort = effort or _default_effort()
-    # Token accounting rides on the model instance: every client built
-    # here gets a handler carrying this agent label, so calls are
-    # attributed without any shared mutable state. Empty label keeps the
-    # shared singleton, which files under the default agent. ``agent_graph``
-    # names the agent graph the model is built for, when that differs from
-    # the label.
-    TOKEN_STATS_HANDLER = (TokenStatsCallbackHandler(agent, graph_name=agent_graph)
-                           if agent else _SHARED_TOKEN_HANDLER)
 
     # Optional explicit provider override.
     # Supported providers:
@@ -1338,6 +1330,38 @@ def create_langchain_llm(
         or os.environ.get("CFD_SCIEINTIST_LLM_PROVIDER")
         or ""
     ).strip().lower()
+
+    # A model of its own for this agent (CFD_SCIENTIST_AGENT_MODELS), else the
+    # study's. Token accounting rides on the model instance: every client
+    # built here gets a handler carrying this agent label, so calls are
+    # attributed without any shared mutable state. Empty label keeps the
+    # shared singleton, which files under the default agent. ``agent_graph``
+    # names the agent graph the model is built for, when that differs from
+    # the label.
+    #
+    # effort_from names where the effort came from, for the error that
+    # refuses it.
+    effort_from = "CFD_SCIENTIST_EFFORT"
+    chosen = _agent_models.choice_for(agent)
+    if chosen:
+        entry, choice = chosen
+        if choice.effort:
+            effort = choice.effort
+            effort_from = f"{_agent_models.SETTING} entry {entry!r}: effort"
+        elif choice.provider == provider:
+            effort = effort or _default_effort()
+        else:
+            # The study's effort was set for its own provider, which another
+            # provider may refuse; this one runs at its own default.
+            effort = None
+        provider, m = choice.provider, choice.model
+        _agent_models.announce(_agent_models.agent_name(agent), entry, choice)
+        # Its own handler, which logs the provider and model actually used.
+        TOKEN_STATS_HANDLER = TokenStatsCallbackHandler(agent, graph_name=agent_graph, provider=provider, model=m)
+    else:
+        effort = effort or _default_effort()
+        TOKEN_STATS_HANDLER = (TokenStatsCallbackHandler(agent, graph_name=agent_graph)
+                               if agent else _SHARED_TOKEN_HANDLER)
 
     def _bedrock_model_id(mm: str) -> str:
         return mm.split("bedrock/", 1)[1].strip() if mm.startswith("bedrock/") else mm
@@ -1380,7 +1404,7 @@ def create_langchain_llm(
                 m = default_codex_model()
             if effort and effort not in _CODEX_EFFORTS:
                 raise ValueError(
-                    f"CFD_SCIENTIST_EFFORT={effort!r} is not supported by provider 'openai-codex' "
+                    f"{effort_from}={effort!r} is not supported by provider 'openai-codex' "
                     f"(accepts {', '.join(_CODEX_EFFORTS)})."
                 )
             return _create_codex_oauth_chat_model(m, temperature, effort=effort, handler=TOKEN_STATS_HANDLER)
@@ -1388,7 +1412,7 @@ def create_langchain_llm(
         if provider == "claude-code":
             if effort and effort not in _CLAUDE_EFFORTS:
                 raise ValueError(
-                    f"CFD_SCIENTIST_EFFORT={effort!r} is not supported by provider 'claude-code' "
+                    f"{effort_from}={effort!r} is not supported by provider 'claude-code' "
                     f"(accepts {', '.join(_CLAUDE_EFFORTS)}). Silently running at a different "
                     "effort than asked for would be invisible except on the bill."
                 )
@@ -1469,7 +1493,7 @@ def create_langchain_llm(
                 if cluster == "sophia":
                     if effort != "none":
                         raise ValueError(
-                            f"CFD_SCIENTIST_EFFORT={effort!r} is not supported on ALCF's Sophia "
+                            f"{effort_from}={effort!r} is not supported on ALCF's Sophia "
                             "cluster. It accepts only 'none', which turns the model's thinking "
                             "off; unset it to keep the served model's default."
                         )
@@ -1518,7 +1542,7 @@ def create_langchain_llm(
                 extra_body = {"chat_template_kwargs": {"enable_thinking": False}}
             elif effort:
                 raise ValueError(
-                    f"CFD_SCIENTIST_EFFORT={effort!r} is not supported by provider 'vertex-endpoint'. "
+                    f"{effort_from}={effort!r} is not supported by provider 'vertex-endpoint'. "
                     "It accepts only 'none', which turns the model's thinking off; unset it to keep "
                     "the served model's default."
                 )
@@ -1560,9 +1584,9 @@ def create_langchain_llm(
                 # honouring the request is not possible, and accepting it
                 # silently would show up only on the bill.
                 raise ValueError(
-                    f"CFD_SCIENTIST_EFFORT={effort!r} is not supported by provider "
+                    f"{effort_from}={effort!r} is not supported by provider "
                     f"{provider!r}. The endpoint accepts the field but does not act on "
-                    "it. Unset CFD_SCIENTIST_EFFORT for this provider."
+                    "it. Drop the effort for this provider."
                 )
             if "/" not in m:
                 raise ValueError(

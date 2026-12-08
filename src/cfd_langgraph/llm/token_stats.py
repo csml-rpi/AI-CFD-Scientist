@@ -35,12 +35,17 @@ class TokenStatsCallbackHandler(BaseCallbackHandler):
     construction, with no locking.
     """
 
-    def __init__(self, agent: str = "", graph_name: str = "") -> None:
+    def __init__(self, agent: str = "", graph_name: str = "", provider: str = "", model: str = "") -> None:
         super().__init__()
         self.agent = (agent or "").strip()
         # The agent graph this model was built for, when its name differs from
         # the label (the manager's graph is "cfd-scientist-manager").
         self.graph_name = (graph_name or "").strip()
+        # The provider and model this handler's model was built with, when they
+        # are not the study's own (CFD_SCIENTIST_AGENT_MODELS). Empty means the
+        # study's CFD_SCIENTIST_LLM_PROVIDER / CFD_SCIENTIST_MODEL.
+        self.provider = (provider or "").strip()
+        self.model = (model or "").strip()
         # run_id -> (model the call asked for, agent graph running it). Keyed
         # by run, so one handler shared across threads never mixes calls up.
         self._runs: Dict[Any, tuple] = {}
@@ -150,7 +155,8 @@ class TokenStatsCallbackHandler(BaseCallbackHandler):
             # this correct if stages are ever routed to different models and
             # only leaves the fallback for providers that report nothing.
             model = (
-                os.getenv("CFD_SCIENTIST_MODEL")
+                self.model
+                or os.getenv("CFD_SCIENTIST_MODEL")
                 or os.getenv("CFD_SCIENITST_MODEL")
                 or ""
             ).strip()
@@ -158,8 +164,11 @@ class TokenStatsCallbackHandler(BaseCallbackHandler):
         try:
             _GLOBAL_STATS.prompt_tokens += int(prompt or 0)
             _GLOBAL_STATS.completion_tokens += int(completion or 0)
+            # The provider this model was built with: with per-agent models the
+            # study's setting names only the default one.
             provider = (
-                os.getenv("CFD_SCIENTIST_LLM_PROVIDER")
+                self.provider
+                or os.getenv("CFD_SCIENTIST_LLM_PROVIDER")
                 or os.getenv("CFD_SCIEINTIST_LLM_PROVIDER")
                 or ""
             )

@@ -647,9 +647,9 @@ def _propose_with_stubbed_llm(out_dir: Path, history: list, elite_iter: int,
     T._foamagent_env = lambda *a, **k: {}
     T.normalize_strategy = lambda *a, **k: "analytic"
     T._llm_duplicate_of = lambda *a, **k: None
-    # foam_llm is constructed inside build_manager_tools, so the stub has to be
-    # in place BEFORE the tools are built -- patching afterwards leaves the real
-    # provider bound and the test reaches for a live token.
+    # foam_llm builds its model through this module's create_langchain_llm when
+    # a tool first asks, so the stub has to be in place while the tool runs --
+    # without it the test reaches for a live token.
     orig = T.create_langchain_llm
     T.create_langchain_llm = lambda *a, **k: _Stub()
     try:

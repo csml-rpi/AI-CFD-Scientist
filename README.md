@@ -327,6 +327,7 @@ The Foam-Agent framework is vendored under `Foam-Agent/`. Modes A and B call it 
 | `CFD_SCIENTIST_LLM_PROVIDER` | LLM provider. One of `bedrock`, `openai`, `anthropic`, `claude-code`, `openai-codex`, `gemini`. | inferred from model id |
 | `CFD_SCIENTIST_MODEL` | Model identifier for the chosen provider. | provider default |
 | `CFD_SCIENTIST_EFFORT` | Reasoning effort for every stage. Accepted values differ by provider; an unsupported one is refused, not downgraded. | provider default |
+| `CFD_SCIENTIST_AGENT_MODELS` | A different provider and model for named agents, e.g. `paper_unified=claude-code:claude-sonnet-4-6@high`. See [Different models for different agents](#different-models-for-different-agents). | unset (every agent uses the three settings above) |
 | `CFD_ORCH_TIMELINE_PATH` | Run timeline path (single-source observability). | per-run default |
 | `CFD_IDEATION_ENABLE_LITERATURE` | `1` to enable literature in ideation. | `1` |
 | `CFD_IDEATION_MAX_PAPERS` | Cap on retrieved papers. | `12` |
@@ -406,6 +407,42 @@ export OPENAI_BASE_URL="..."  # Gemini OpenAI-compatible proxy
 ```
 
 The interpreter / analysis / vision-QA steps need a **vision-capable** model (they read PNGs). If you set a text-only model, those steps will fail.
+
+### Different models for different agents
+
+One study can run its agents on different models. `CFD_SCIENTIST_AGENT_MODELS` names an agent
+and gives it a provider, a model and, after `@`, an optional effort. Every agent it does not
+name keeps the three settings above.
+
+```bash
+# The manager and everything else on Codex; the paper writer and reviewer on Claude.
+export CFD_SCIENTIST_LLM_PROVIDER=openai-codex
+export CFD_SCIENTIST_MODEL=codex
+export CFD_SCIENTIST_AGENT_MODELS="paper_unified=claude-code:claude-sonnet-4-6@high"
+```
+
+- **Format.** `<agent>=<provider>:<model>[@<effort>]`. Separate entries with `;`, `,` or new
+  lines. The provider is the text before the first `:`, so a model id may itself contain `:`
+  (a Bedrock ARN). A malformed entry or an unknown provider stops the study with an error.
+- **Agent names** are the ones in the `agent` column of a study's
+  `llm_token_usage_calls.jsonl`. Common ones: `manager`, `tool:run_case_native` (the case
+  writer), `case-runner`, `translate_case`, `interpret`, `analyze`, `viz`,
+  `tool:propose_and_rank_hypotheses`, `tool:fetch_literature`, `paper_unified`. A
+  `manager` entry covers the manager's own turns, not its tools: each tool uses its own
+  entry, else the study's model. A script started by another stage
+  (`open_ended_discovery/code_mod_agentic`) takes its own entry (`code_mod_agentic`) if
+  there is one, else that stage's.
+- **Effort.** An `@effort` is used as given and must be one the provider accepts;
+  `bedrock`, `openai`, `anthropic` and `gemini` take none here, so one for them is refused.
+  Without one, an agent on the study's provider keeps the study's effort; an agent on
+  another provider gets that provider's default.
+- **Checking it.** Each named agent prints `[llm] <agent> runs on <provider>:<model>` once,
+  and the `provider` and `model` columns of `llm_token_usage_calls.jsonl` record what each
+  call used. An agent name that matches nothing is not an error, so check these.
+- Stage names are set when `scripts/cfd_cli.py` runs a study. The older
+  `scripts/orchestrator_run.py` path does not name its stages, so stage entries
+  (`paper_unified`, `interpret`, ...) do not apply there.
+- Each provider needs its own login or key, as described above.
 
 ---
 
