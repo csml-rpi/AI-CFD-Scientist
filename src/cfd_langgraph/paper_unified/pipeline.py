@@ -270,6 +270,10 @@ def run_unified_paper_pipeline(
     prompts = PromptLoader(settings.prompts_path)
     writer = WriterAgent(model=model, prompt_loader=prompts)
     reviewer = PaperReviewerAgent(model=model, prompt_loader=prompts)
+    # Sentences the paper must keep: one for each solver the AI system added.
+    from cfd_langgraph.shelf_agent import disclosures
+
+    required_sentences = [d["sentence"] for d in disclosures(run_dir)]
 
     paper_dir.mkdir(parents=True, exist_ok=True)
     tex_path = paper_dir / "paper_draft.tex"
@@ -610,6 +614,7 @@ def run_unified_paper_pipeline(
             reference_report=ref_summary,
             valid_figure_paths=_fig_paths_for_review(),
             study_brief=topic,
+            required_sentences=required_sentences,
         )
         # Judged from the rendered figures themselves (a vision call), not from
         # the LaTeX alone; None (not judged) is kept as None, never as a pass.
@@ -749,6 +754,7 @@ def run_unified_paper_pipeline(
             review = reviewer.review(
                 tex_content=paper_tex, compile_ok=True, compile_error="",
                 reference_report="", valid_figure_paths=rels, study_brief=topic,
+                required_sentences=required_sentences,
             )
             review.update(reviewer.judge_figure_physics(rendered_pngs, paper_tex))
             review["missing_embeds"] = missing_embeds(paper_tex, rendered_pngs)

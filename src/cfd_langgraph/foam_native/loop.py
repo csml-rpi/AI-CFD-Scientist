@@ -1761,7 +1761,7 @@ def _run_seeded_case(
         allrun_path.write_text(allrun_mod.build_mesh_and_solve_allrun(
             solver, case_dir=case_dir, mesh_given=mesh_given))
         allrun_path.chmod(0o755)
-    allrun_env = case_env(openfoam_path)
+    allrun_env = case_env(openfoam_path, case_dir)
     _clean_stale_run_artifacts(case_dir)
 
     remaining = max(60, max_time_limit_s - int(time.monotonic() - t0))
@@ -2996,7 +2996,7 @@ def run_foam_case(
 
     if start_case_dir is not None and base_case_seed_dir is not None:
         how = _apply_start_case(case_dir, Path(start_case_dir), Path(base_case_seed_dir),
-                                case_env(openfoam_path))
+                                case_env(openfoam_path, case_dir))
         print(f"[foam-native] {case_dir.name} starts {how}", flush=True)
 
     # Stage 6 — Allrun
@@ -3071,9 +3071,10 @@ def run_foam_case(
     # sourced OpenFOAM, Allrun fails at its first line ("$WM_PROJECT_DIR"
     # empty), regardless of anything the model discovers via a separate
     # run_shell call (that's a different subprocess's environment, it
-    # doesn't propagate here). Resolve the real environment once and reuse
-    # it for every retry loop iteration.
-    allrun_env = case_env(openfoam_path)
+    # doesn't propagate here). The real environment is resolved here and
+    # again before every run: a solver the agent added joins the path only of
+    # a case whose controlDict names it, and a repair may change that.
+    allrun_env = case_env(openfoam_path, case_dir)
     # Case directories are reused across relaunches (run_case_native always
     # writes to out_dir/cases/<case_id>, and a RERUN/REVISE case is handed
     # back to a subagent under the same case_id), so the very first attempt
@@ -3129,6 +3130,7 @@ def run_foam_case(
             loop_count -= 1
             break
         run_started = time.time()
+        allrun_env = case_env(openfoam_path, case_dir)
         ledger.before_run(loop_count)
         returncode, out, err, timed_out = run_script(["./Allrun"], case_dir, allrun_env, max(remaining, 60))
         _reap_case_processes(case_dir)
@@ -3293,7 +3295,7 @@ def run_foam_case(
         # ("case.foam"), and none of the case's records were made
         # (shelf_demo_hystrath_20261022_1030).
         run_result["post_processing"] = run_post_with_repairs(
-            llm, case_dir, user_requirement, allrun_env,
+            llm, case_dir, user_requirement, case_env(openfoam_path, case_dir),
             max(max_time_limit_s - (time.monotonic() - t0), 600.0),
             history=history, solver_notes=solver_notes, zero_template=zero_template, apply=apply_edits)
 
@@ -4144,7 +4146,7 @@ def refine_mesh_from_parent(
 
     block_mesh_path = case_dir / "system" / "blockMeshDict"
     parent_bmd = base_case_dir / "system" / "blockMeshDict"
-    allrun_env = case_env(openfoam_path)
+    allrun_env = case_env(openfoam_path, case_dir)
     # The parent's own Allrun may change its mesh after blockMesh
     # (snappyHexMesh adds and removes cells), so its final mesh is no measure
     # of a refinement of blockMeshDict: count the parent's blockMesh mesh.
@@ -4421,7 +4423,7 @@ def extend_run(
     ledger = _CaseLedger(case_dir)
     ledger.before_run(1, "extension run")
     returncode, out, err, timed_out = run_script(["./Allrun.extend"], case_dir,
-                                                 case_env(openfoam_path), max_time_limit_s)
+                                                 case_env(openfoam_path, case_dir), max_time_limit_s)
     out = out + "\n" + err + ("\ntimed out" if timed_out else "")
     (case_dir / "Allrun.extend.out").write_text(out)
     ledger.after_run(1, "extension run")

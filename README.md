@@ -275,6 +275,146 @@ provider outage. The loop manages that lifecycle:
 
 ---
 
+## New physics: solvers the agent adds
+
+The solvers in `solvers/` were added and checked by people. When a study needs physics that
+none of them has, the agent can find an OpenFOAM solver in a public repository, build it, test
+it and use it. **This is off by default.** The person who owns the machine turns it on.
+
+### Turning it on
+
+```bash
+export CFD_SCIENTIST_AGENT_SOLVERS=1
+```
+
+Set it once, in the environment the studies start from. Bubblewrap (`/usr/bin/bwrap`) must be
+installed. Without it the agent cannot fetch, build or test anything, and it says so.
+
+### How it works
+
+1. **Find.** `shelf_solvers` shows no solver that fits. The agent searches github.com with
+   `shelf_search` (GitHub's public search, no login; only the search words are sent) and lists
+   a repository's branches with `shelf_refs` to pick the one for your OpenFOAM version. It can
+   also fetch from gitlab.com, bitbucket.org or codeberg.org if it knows the address. A
+   published solver that passes its checks comes before one the agent writes for the study.
+2. **Fetch.** `shelf_fetch` downloads one commit. It reports the licences it finds in the code,
+   the folders and the tutorial cases.
+3. **Add.** The agent reads the code and writes an entry: `solver.yaml` (what to build and what
+   it makes), `checks.py` (how to test it) and, if needed, `build.sh`. `shelf_add` checks the
+   format and stores the entry as a new revision. The entry must name a licence found in the
+   code, and only open licences are accepted (GPL, LGPL, MIT, BSD, Apache). One study may make
+   at most 30 searches, 5 downloads and 8 revisions.
+4. **Build and test.** `shelf_install` builds the solver. Every program and library the entry
+   declares must be built; each program must start and each library must load. Then it runs
+   the checks. Each check runs a tutorial case and compares a measured number with a known
+   answer: an analytical solution or reference data that ships with the code. A check that
+   already passes before the solver runs is rejected, because it tests nothing.
+5. **Use.** Only a solver whose checks all pass is usable. A case sees it only when the case
+   names it, as its application, its foamRun solver module or in a `libs (...)` line, in its
+   own `controlDict` or in that of a case folder inside it (up to three levels down).
+
+No person approves any step. You can still step in at any time with Esc or Ctrl-C.
+
+### No internet
+
+Some machines reach the model but not the internet: a cluster node behind a firewall, say.
+
+- **Three tries first.** The first time a study needs GitHub, it tries it up to three times,
+  10 s and then 30 s apart, one check at a time. Any reply from GitHub counts, even a refusal
+  or a redirect; no reply or a server error does not. The answer holds for the rest of the
+  run, so the study waits only once. It is held by the running program, not read back from a
+  file the study's own scripts could change; `shelf_record.json` keeps a copy for readers. A
+  resumed study tries again.
+- **Then it says so at once.** When all three tries fail, the search, the branch listing and
+  the download answer straight away that GitHub cannot be reached, and say what to do instead.
+  A download that the network cuts off is checked the same way, and then it does not count
+  against the study's 5 downloads.
+- **The agent writes the solver.** It writes it from memory and its knowledge of CFD and
+  OpenFOAM: the source and at least one small test case, in a folder of the study.
+  `shelf_write` copies that folder onto the shelf, read-only, like a download. From there it
+  is added, built and tested exactly like a downloaded solver. Its entry says `repo: none` and
+  `license: GPL-3.0`, the licence of OpenFOAM, which it is built against.
+- **Only as a fallback.** `shelf_write` works only after the three failed tries. While GitHub
+  answers, a published solver comes first.
+- **Starter cases too.** A starter case that needs a missing program gets the same way out:
+  the agent writes a solver that provides that program, and the case is tried again.
+- **The paper says who wrote it.** It carries a different fixed sentence: "*name* was written
+  by the AI system that ran this study, from memory and its knowledge of CFD and OpenFOAM, and
+  built and tested by it; it is not a published code, and no person reviewed its source code
+  or its tests." The final audit checks for that sentence (H36). There is no repository or
+  commit to name.
+- **Limits.** A study may store 12 written versions of a solver, and, once it writes one, 16
+  entry revisions in all: its own code usually needs more rounds of build errors.
+- **Not under a name the repository's solvers hold.** A written solver cannot provide a program
+  that one of the solver entries in `solvers/` provides (`olaFlow`, say), even when that entry
+  is not installed. Without internet, a starter case that runs such a program stays blocked;
+  the study can still run cases of its own with a written solver under another name.
+
+### What is protected
+
+- **Fetch, build and test run in a sandbox.** They see only what they need: the system
+  programs, OpenFOAM, Python and their own folders. Your other files, your API keys and your
+  environment stay hidden. They cannot write outside their own folders and a private `/tmp`.
+  Only the fetch and the branch listing (`shelf_refs`, also sandboxed) can reach the network;
+  the search is a plain request to GitHub's API, and the check that GitHub can be reached a
+  plain request to github.com. Time and disk limits stop a job that runs away; the
+  disk limits also count `/tmp`, sparse files and deleted files that are still open.
+- **Tested files are sealed.** After the test, the entry and the build are made read-only and
+  fingerprinted. Any later change makes the solver unusable until it is tested again.
+- **Names are kept apart.** An added solver cannot take the name of a program or library from
+  OpenFOAM or from `solvers/`.
+- **The starter check builds no missing solver.** When a starter case's `controlDict` names a
+  program, a foamRun solver module or a library that this installation does not have, and the
+  case does not build it from its own `Make/files`, the check runs nothing for it. The agent
+  that ports starter cases to your OpenFOAM version has no network and may only switch to this
+  installation's own equivalent (an older solver name, say). Its copy is judged by your case:
+  a program or library it builds, or names by a path your case does not name, counts as
+  missing. A `libs` list kept in a variable must be written out to be checked. A third-party
+  solver comes through the steps above, and the case is tried again then (by `read_starter_folder` or the
+  mesh gate). With the setting off, starter cases are checked as before.
+- **Other cases never see it.** A case that does not name the solver runs exactly as before.
+- **It stays on this machine.** A case is not sent to Perlmutter when its files or its run
+  commands mention an added solver, or when its solver cannot be read for sure (for example
+  one set through a `$variable` or an `#include` in its `controlDict`, or a case too large to
+  scan).
+- **Every use is written down.** The study folder keeps `shelf_record.json`. If that record
+  cannot be written, the case does not get the solver. The analysis and the paper say which
+  solver was used, from which repository and commit, and which tests it passed. The paper
+  carries one fixed sentence for it: "*name* was downloaded, built and tested by the AI system
+  that ran this study; no person reviewed its source code or its tests." (A solver the agent
+  wrote has its own sentence; see [No internet](#no-internet).) The paper reviewer is told to
+  keep that sentence, and the final audit fails a paper without it (check H36).
+
+### Remaining risk
+
+- **In a study case, the solver runs outside the sandbox.** A case that names it runs it as
+  you, like any other solver. Harmful code in it could then read your files or use the network.
+- **A starter case's own scripts run outside the sandbox.** Its `Allrun` runs as you when the
+  starter is checked, like a study case's, with any change the porting agent made to it.
+- **Checks can be weak.** Passing shows that the solver reproduces a few known answers. It does
+  not show that it is right for your problem.
+- **A written solver is the agent's own code.** It is not the published project, even when it
+  provides a program of the same name. Its checks are all that stands behind it.
+- **No internet is decided once per run.** A study that found GitHub unreachable does not try
+  again later in that run, even if the network comes back. Resuming it tries again.
+- **No sandbox is perfect.** A bug in the kernel or in bubblewrap could let code out.
+
+### Guidelines
+
+- Turn it on only on a machine with no sensitive data and no credentials you would mind losing.
+- Read the label. Each added solver is marked *added and tested by the agent; not reviewed by a
+  person*.
+- Read the entry and its checks in `$CFD_SCIENTIST_SHELF/registry/<name>/rev-<revision>/`
+  before you trust a result. The default shelf is `~/.cfd_scientist/shelf`.
+- To keep a solver for good, a person reviews its entry and opens a pull request that adds it
+  to `solvers/`.
+- To remove one, make its sealed folder writable again, then delete it:
+  `chmod -R u+w $CFD_SCIENTIST_SHELF/registry/<name> && rm -rf $CFD_SCIENTIST_SHELF/registry/<name>`.
+- *Busy* means another study is building or fetching the same solver. Wait, or read
+  `progress.log` in `$CFD_SCIENTIST_SHELF/builds/<name>/<fork>_<version>/records/`.
+
+---
+
 ## Install
 
 ### System prerequisites
@@ -333,6 +473,8 @@ The Foam-Agent framework is vendored under `Foam-Agent/`. Modes A and B call it 
 | `CFD_IDEATION_MAX_EXPERIMENTS` | Cap on proposed experiments. | `50` |
 | `CFD_WORKFLOW_MAX_EXPERIMENTS_TOTAL` | Cap on total experiments. | `50` |
 | `CFD_WORKFLOW_MAX_RERUNS_PER_EXPERIMENT` | Per-case rerun cap. | `2` |
+| `CFD_SCIENTIST_SHELF` | Where third-party solvers are built and kept. | `~/.cfd_scientist/shelf` |
+| `CFD_SCIENTIST_AGENT_SOLVERS` | `1` lets the agent fetch, build, test and use solvers nobody reviewed. Read [New physics: solvers the agent adds](#new-physics-solvers-the-agent-adds) first. | off |
 
 ### LLM provider — subscription or API
 
@@ -417,6 +559,7 @@ The interpreter / analysis / vision-QA steps need a **vision-capable** model (th
 | `src/cfd_langgraph/` | The Python package: agents, prompts loader, workflow graph. |
 | `src/cfd_langgraph/cli/` | The interactive CLI (`repl.py`) — terminal UI, interrupt handling, approval gates. |
 | `src/cfd_langgraph/manager/` | The deepagents manager: `deep_agent.py` (graph + system prompt), `subagents.py` (`case-runner`, `oed-candidate-runner`), `tools.py` (every tool the agents call), `control.py` (interrupts + filesystem permissions). |
+| `solvers/` | Third-party OpenFOAM solvers that people added and checked, one folder each (`solver.yaml`, `checks.py`, `build.sh`). `src/cfd_langgraph/solver_shelf.py` builds and lists them. Solvers the agent adds live on the shelf instead (`shelf_agent.py`, sandboxed by `untrusted.py`). |
 | `src/cfd_langgraph/scheduling/` | `CaseCoordinator` and the concurrency calibration that bounds how many solvers run at once. |
 | `src/cfd_langgraph/llm/` | Provider factory, subscription OAuth (Claude Code / Codex), prompt-caching middleware. |
 | `cfd-skills/` | Mode C's per-stage skill recipes (ARIS/DS-style; expert prompts embedded). 16 SKILLs — see [`cfd-skills/README.md`](cfd-skills/README.md). |
