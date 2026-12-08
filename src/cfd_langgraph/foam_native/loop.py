@@ -54,6 +54,31 @@ def _without_case_name(case_dir: Path, rel: Path) -> Path:
     return Path(rel)
 
 
+def _without_invented_top_folder(case_dir: Path, subtasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The files of a new case without a folder every one of them was put
+    in, when that folder holds the case (its 0/, constant/ or system/): the
+    case is the case folder itself. Written into
+    cases/case_002/viscosity-ratio-10/, a case had no controlDict at its
+    top, where its Allrun and the run tools look, and its runs failed
+    ("cannot find file .../case_002/system/controlDict"; agent_solver_live
+    run_20261206_1648). Only for a case written from nothing: a seeded case
+    (copied in after this) or one that already has its folders may hold a
+    copy of itself on purpose (a timing_case/)."""
+    paths = [Path(str(s.get("folder_name") or "")) / str(s.get("file_name") or "") for s in subtasks]
+    if not paths or any(p.is_absolute() or len(p.parts) < 2 for p in paths):
+        return subtasks
+    if any((Path(case_dir) / d).exists() for d in _CASE_FILE_DIRS):
+        return subtasks
+    top = paths[0].parts[0]
+    if (top in _CASE_FILE_DIRS or top in (".", "..") or any(p.parts[0] != top for p in paths)
+            or not any(p.parts[1] in _CASE_FILE_DIRS for p in paths)):
+        return subtasks
+    print(f"[foam-native] every file was put in {top}/; written at the case's top instead", flush=True)
+    return [{**s, "folder_name": p.parent.relative_to(top).as_posix() if len(p.parts) > 2 else "",
+             "file_name": p.name}
+            for s, p in zip(subtasks, paths)]
+
+
 # What a solver's run script (DAFoam's runScript.py) may become when it is
 # written or edited. Told only to compute what the requirement asks, the model
 # grew the 77-line starter script to 1,700-2,600 lines with up to 109 checks of
@@ -2666,7 +2691,9 @@ def run_foam_case(
                   "the mesh is not written as text", flush=True)
             continue
         safe.append(subtask)
-    subtasks = safe
+    seeded = given_files or any(d is not None for d in (mesh_seed_case_dir, functions_seed_case_dir,
+                                                        base_case_seed_dir))
+    subtasks = safe if seeded else _without_invented_top_folder(case_dir, safe)
     _remove_pattern_named_files(case_dir)
     given_mesh = any(d is not None and _prescribed_mesh(Path(d)) for d in (mesh_seed_case_dir, base_case_seed_dir))
     if given_mesh:
