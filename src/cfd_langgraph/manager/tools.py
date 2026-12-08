@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import subprocess
+import contextvars
 import time
 from concurrent.futures import ThreadPoolExecutor
 import sys
@@ -27,6 +28,7 @@ from cfd_langgraph.hypothesis_pipeline import run_propose_critique_rank
 from cfd_langgraph.knowledge_bundle import KnowledgeBundle
 from cfd_langgraph.model_requirements import model_requirements_block
 from cfd_langgraph.llm.factory import create_langchain_llm
+from cfd_langgraph.llm import agent_models as _agent_models
 from cfd_langgraph.scheduling import CaseCoordinator
 from cfd_langgraph.starter_cases import (
     match_reference_to_case,
@@ -4049,7 +4051,12 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         forced_max_concurrency=settings.max_parallel_cases,
     )
     bundle = KnowledgeBundle(settings.knowledge_bundle_dir)
-    foam_llm = create_langchain_llm(model=settings.model, temperature=0.0)
+    # The model the tools hand to the case writer and their other helpers,
+    # called as foam_llm(): chosen for the tool that asks, so a
+    # CFD_SCIENTIST_AGENT_MODELS entry for one tool applies to that tool.
+    # Built at first use, through this module's create_langchain_llm.
+    foam_llm = _agent_models.per_agent(
+        lambda: create_langchain_llm(model=settings.model, temperature=0.0))
     state_lock = threading.Lock()
 
     def _now() -> str:
@@ -4340,7 +4347,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         try:
             solver = foam_native.loop._read_solver_from_control_dict(Path(seed)) or ""
             items = review.condition_changes(
-                foam_llm, foamfiles_xml=foam_native.loop._case_files_xml(Path(seed), given=set()),
+                foam_llm(), foamfiles_xml=foam_native.loop._case_files_xml(Path(seed), given=set()),
                 user_requirement=text, solver_notes=rag.shelf_usage_notes(text, solver))
         except Exception as exc:  # noqa: BLE001 -- unanswered, the gate checks the starter as before
             print(f"[mesh-gate] {physics_group}: the requirement's condition could not be compared "
@@ -5088,7 +5095,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         # Search on a short query distilled from the research question; the
         # checkpoint still records the full topic.
-        query, broader = _literature_query(topic, foam_llm)
+        query, broader = _literature_query(topic, foam_llm())
         attempts: List[Dict[str, Any]] = []
         proc = None
         paper_count = 0
@@ -5703,10 +5710,14 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         if jobs:
             with ThreadPoolExecutor(max_workers=min(8, len(studies))) as pool:
+                # Each study is written in a copy of this tool's context, so its
+                # model calls are filed under this tool, not the manager.
                 # Ordered by case_id afterwards, not by completion: case_001..N
                 # must stay stable, because run_mesh_gate matches
                 # user_requirement_text byte for byte.
-                out = sorted((e for group in pool.map(_one_study, studies.values()) for e in group),
+                futures = [pool.submit(contextvars.copy_context().run, _one_study, study_jobs)
+                           for study_jobs in studies.values()]
+                out = sorted((e for future in futures for e in future.result()),
                              key=lambda r: r["case_id"])
         print(
             f"  [requirements] {len(out)} generated in {time.monotonic() - started_all:.0f}s",
@@ -6025,7 +6036,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         # Caller-supplied metrics win; otherwise read the study rather than
         # falling back to a fixed list that has nothing to do with it.
         requested = [str(m).strip() for m in (metrics or []) if str(m).strip()]
-        metric_specs = _study_metrics(out_dir, foam_llm)
+        metric_specs = _study_metrics(out_dir, foam_llm())
         if requested:
             by_name = {str(m.get("name")): m for m in metric_specs if m.get("name")}
             metric_specs = [by_name.get(n, {"name": n}) for n in requested]
@@ -6542,7 +6553,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         baseline_result = _solved_earlier(baseline_dir) or coordinator.run_case(
             f"meshgate::{physics_group}",
             lambda: foam_native.run_foam_case(
-                foam_llm, baseline_dir, baseline_requirement, openfoam_path=settings.openfoam_path,
+                foam_llm(), baseline_dir, baseline_requirement, openfoam_path=settings.openfoam_path,
                 functions_seed_case_dir=starter_seed,
                 prepare=mesh_assessment.ensure_time_averaging,
                 # At the starter's own condition the gate's baseline level is
@@ -6818,13 +6829,13 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     # The next level copies this one's files, so it starts once
                     # this mesh is written and this one solves once it has copied.
                     if k + 1 < len(ranks):
-                        futures[names[k + 1]] = pool.submit(_level, k + 1)
+                        futures[names[k + 1]] = pool.submit(contextvars.copy_context().run, _level, k + 1)
                         meshed[k + 1].wait(1800)
                     meshed[k].set()
 
                 try:
                     result = foam_native.refine_mesh_from_parent(
-                        foam_llm, case, parent, instruction,
+                        foam_llm(), case, parent, instruction,
                         case_solver=case_solver, openfoam_path=settings.openfoam_path,
                         mesh_review=lambda child: mesh_assessment.review_refinement(
                             llm, parent=parent, child=child, instruction=instruction),
@@ -6837,7 +6848,10 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     meshed[k].set()
                     reviewed[k].set()
 
-            futures[names[0]] = pool.submit(_level, 0)
+            # Each level runs in a copy of this tool's context, so its model
+            # calls are this tool's: chosen for it (CFD_SCIENTIST_AGENT_MODELS)
+            # and filed under it in the token log, not under the manager.
+            futures[names[0]] = pool.submit(contextvars.copy_context().run, _level, 0)
             meshed[-1].wait(3600)
             pool.shutdown(wait=False)
             return futures
@@ -6915,7 +6929,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             ref_result = _solved_earlier(ref_dir, parent) or coordinator.run_case(
                 f"meshgate::{physics_group}",
                 lambda: foam_native.refine_mesh_from_parent(
-                    foam_llm, ref_dir, parent, refine_instruction,
+                    foam_llm(), ref_dir, parent, refine_instruction,
                     case_solver=case_solver, openfoam_path=settings.openfoam_path,
                     mesh_review=lambda child: mesh_assessment.review_refinement(
                         llm, parent=parent, child=child, instruction=refine_instruction),
@@ -7152,7 +7166,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 result = coordinator.run_case(
                     f"meshgate::{physics_group}",
                     lambda: foam_native.run_foam_case(
-                        foam_llm, run_dir, requirement_text, openfoam_path=settings.openfoam_path,
+                        foam_llm(), run_dir, requirement_text, openfoam_path=settings.openfoam_path,
                         base_case_seed_dir=start_case, seed_only=True,
                     ),
                 )
@@ -9820,7 +9834,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # per manager retry and can only come back empty.
                 raw_candidates = []
             else:
-                batch = structured_output(foam_llm, _OEDCandidateBatch).invoke(prompt)
+                batch = structured_output(foam_llm(), _OEDCandidateBatch).invoke(prompt)
                 raw_candidates = [c.model_dump() for c in batch.candidates]
         except Exception as exc:
             # A malformed structured-output response is a transient proposer
@@ -9985,7 +9999,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # Exact-keyed coefficient experiments are already settled above;
                 # everything else needs a reading of what the proposal actually
                 # does, which is a judgement, not a string comparison.
-                repeats = _llm_duplicate_of(candidate, history, foam_llm)
+                repeats = _llm_duplicate_of(candidate, history, foam_llm())
             if repeats:
                 duplicates_skipped.append(
                     f"{str(candidate.get('hypothesis') or '')[:100]} (repeats {repeats})"
@@ -10718,7 +10732,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
     def foam_parse_requirement(requirement_text: str) -> dict:
         """FoamAgent Stage 1: natural-language requirement -> {case_name,
         case_domain, case_category, case_solver}."""
-        return foam_native.parser.parse_requirement(foam_llm, requirement_text)
+        return foam_native.parser.parse_requirement(foam_llm(), requirement_text)
 
     def foam_retrieve_references(requirement_text: str, case_solver: str, case_domain: str = "", case_category: str = "") -> dict:
         """FoamAgent Stage 2: RAG retrieval over OpenFOAM tutorials (with the
@@ -10727,7 +10741,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
     def foam_decompose_subtasks(requirement_text: str, dir_structure: str = "") -> dict:
         """FoamAgent Stage 3: requirement -> list of {file_name, folder_name} subtasks."""
-        return {"subtasks": foam_native.decomposer.decompose_subtasks(foam_llm, requirement_text, dir_structure)}
+        return {"subtasks": foam_native.decomposer.decompose_subtasks(foam_llm(), requirement_text, dir_structure)}
 
     def foam_write_case_file(
         case_id: str, file_name: str, folder_name: str, requirement_text: str,
@@ -10745,7 +10759,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         if path_error:
             return {"error": path_error}
         content = foam_native.writer.write_file_initial(
-            foam_llm, file_name=file_name, folder_name=folder_name, user_requirement=requirement_text,
+            foam_llm(), file_name=file_name, folder_name=folder_name, user_requirement=requirement_text,
             tutorial_reference=tutorial_reference, written_files_ctx="", case_solver=case_solver,
         )
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -10764,7 +10778,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         # ranks. Built bare, this tool left out every one of those.
         solver = foam_native.loop._read_solver_from_control_dict(case_dir) or case_solver
         command_text = foam_native.allrun.generate_allrun_commands(
-            foam_llm, dir_structure=dir_structure, case_info={"case_solver": solver},
+            foam_llm(), dir_structure=dir_structure, case_info={"case_solver": solver},
             allrun_reference=allrun_reference, mesh_type=mesh_type,
         )
         allrun_path = case_dir / "Allrun"
@@ -10784,7 +10798,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         if path_error:
             return {"error": path_error}
         analysis = foam_native.review.review_errors(
-            foam_llm, tutorial_reference="", foamfiles_xml="",
+            foam_llm(), tutorial_reference="", foamfiles_xml="",
             error_logs=foam_native.loop.collect_error_logs(case_dir), user_requirement=requirement_text,
         )
         return {"analysis": analysis}
@@ -10895,7 +10909,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 return {"case_id": case_id, "error": "post_only: this case has no Allrun.post. Redo its "
                         "post-processing with a script in the study folder run by run_python."}
             post = foam_native.loop.run_post_with_repairs(
-                foam_llm, post_case, _canonical_requirement(case_id)[0], case_env(settings.openfoam_path), 3600)
+                foam_llm(), post_case, _canonical_requirement(case_id)[0], case_env(settings.openfoam_path), 3600)
             post_record["post_processing"] = {**post, "post_only": True}
             # The record keeps the time the run ended: what was changed after
             # that is carried into the next run (_edited_since_run), and an
@@ -11322,7 +11336,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         result = coordinator.run_case(
             physics_group,
             lambda: foam_native.run_foam_case(
-                foam_llm, case_dir, writer_requirement, mesh_type=mesh_type, max_loop=max_loop,
+                foam_llm(), case_dir, writer_requirement, mesh_type=mesh_type, max_loop=max_loop,
                 given_files=given, carried_files=carried,
                 max_time_limit_s=int(min(max(float(time_limit_hours or 6.0), 0.25), 72.0) * 3600),
                 openfoam_path=settings.openfoam_path,
