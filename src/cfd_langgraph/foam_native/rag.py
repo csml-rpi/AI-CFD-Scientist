@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -111,7 +112,12 @@ def _build_installed_index() -> bool:
 
 
 def _case_text(case: Path, budget: int) -> str:
-    """A tutorial case's input files, each cut to its share of ``budget``."""
+    """A tutorial case's input files within ``budget``: each file whole when
+    it fits its share, the room a shorter file leaves shared among the
+    longer ones (so one long file, such as a controlDict with a needed
+    setting at its end, is not cut while short files leave room unused).
+    The shares never add up to more than the budget, so no file is lost
+    to the final cut; a file left no room at all is not shown."""
     files = [p for sub in ("system", "constant", "0", "0.orig") if (case / sub).is_dir()
              for p in sorted((case / sub).rglob("*"))
              if p.is_file() and "polyMesh" not in p.parts and p.stat().st_size < 200_000]
@@ -119,13 +125,19 @@ def _case_text(case: Path, budget: int) -> str:
         files.append(case / "Allrun")
     from cfd_langgraph.openfoam_version import _strip_comments
 
-    share = max(400, budget // max(1, len(files)))
-    parts = []
+    texts = []
     for p in files:
         text = p.read_text(encoding="utf-8", errors="ignore")
-        text = _strip_comments(text).strip() if p.name != "Allrun" else text
-        parts.append(f"<file path=\"{p.relative_to(case)}\">\n{text[:share]}\n</file>")
-    return "\n".join(parts)[:budget]
+        texts.append((p, _strip_comments(text).strip() if p.name != "Allrun" else text))
+    wrap = [(f"<file path=\"{p.relative_to(case)}\">\n", "\n</file>") for p, _ in texts]
+    left = budget - sum(len(a) + len(b) for a, b in wrap) - max(0, len(texts) - 1)
+    cap: Dict[int, int] = {}
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i][1]))
+    for k, i in enumerate(order):
+        cap[i] = min(len(texts[i][1]), max(0, left) // (len(order) - k))
+        left -= cap[i]
+    return "\n".join(a + text[:cap[i]] + b for i, ((_, text), (a, b)) in enumerate(zip(texts, wrap))
+                     if cap[i] or not text)[:budget]
 
 
 def _installation_tutorials(user_requirement: str, case_solver: str, top: int = 2) -> Dict[str, Any]:
@@ -161,13 +173,42 @@ def _installation_tutorials(user_requirement: str, case_solver: str, top: int = 
             "allrun_reference": allrun, "fallback": True, "source": "installation tutorials"}
 
 
+def _split_words(words: set) -> set:
+    """The words, plus the parts of each hyphenated one: a requirement's
+    "buckley-leverett" then meets a folder named Buckley-Leverett, whose
+    camel-case split gives buckley and leverett."""
+    return set(words) | {p for w in words for p in w.split("-") if len(p) >= 3}
+
+
+def _checked_tutorials(solver: Dict[str, Any]) -> set:
+    """The tutorials (paths inside the source) the build's passed checks
+    ran: the tutorial each check records (scripts/shelf_validate.py notes
+    it); for a record from before checks noted it, a check run in place,
+    whose case is the tutorial itself. Any other case path names none."""
+    build = Path(solver["_build"])
+    out = set()
+    for check in (solver.get("_record") or {}).get("checks") or []:
+        if not check.get("passed"):
+            continue
+        if check.get("tutorial"):
+            out.add(posixpath.normpath(str(check["tutorial"]).replace("\\", "/")))   # ./a, a/../a/b
+            continue
+        case = Path(str(check.get("case") or ""))
+        if case.is_relative_to(build / "src"):
+            out.add(case.relative_to(build / "src").as_posix())
+    return out
+
+
 def _shelf_tutorials(user_requirement: str, case_solver: str, top: int = 2) -> Dict[str, Any]:
     """References for a case that uses a third-party solver from the shelf
     (cfd_langgraph.solver_shelf): that solver's own tutorials, as ported to
-    this installation, those sharing most words with the requirement first.
+    this installation. First the tutorials run by the case's own program
+    (a package such as porousMultiphaseFoam holds tutorials of many), among
+    them first one a passed check of the build ran (its settings are known
+    to work here), then those sharing most words with the requirement.
     Neither the prebuilt index nor the installation's tutorials hold them."""
     from cfd_langgraph import solver_shelf
-    from cfd_langgraph.openfoam_version import get_profile
+    from cfd_langgraph.openfoam_version import case_solver as program_of, get_profile
 
     empty = {"ok": False}
     profile = get_profile()
@@ -176,14 +217,26 @@ def _shelf_tutorials(user_requirement: str, case_solver: str, top: int = 2) -> D
     chosen_solvers = solver_shelf.solvers_for(user_requirement, case_solver, profile)
     if not chosen_solvers:
         return empty
-    words = solver_shelf._words(user_requirement)
+    words = _split_words(solver_shelf._words(user_requirement))
     cases = []
     for solver in chosen_solvers:
+        build = Path(solver["_build"])
+        checked = _checked_tutorials(solver)
         for case in solver_shelf.tutorial_cases(solver):
-            name_words = {w for part in case.parts[-3:] for w in solver_shelf._words(
-                "".join(" " + ch if ch.isupper() else ch for ch in part))}
-            cases.append((-len(words & name_words), sum(1 for _ in case.rglob("*")), case))
-    chosen = [c for _, _, c in sorted(cases)[:top]]
+            name_words = _split_words({w for part in case.parts[-3:] for w in solver_shelf._words(
+                "".join(" " + ch if ch.isupper() else ch for ch in part))})
+            rel = next((case.relative_to(root).as_posix() for root in (build / "src", build / "tutorials_ported")
+                        if case.is_relative_to(root)), "")
+            was_checked = bool(rel) and rel in checked
+            own = program_of(case)["application"] == case_solver
+            cases.append((not own, not was_checked, -len(words & name_words),
+                          sum(1 for _ in case.rglob("*")), case))
+    cases.sort()
+    # a checked tutorial of the case's own program is shown alone, with the
+    # whole budget, so its files are cut less or not at all: a setting cut off
+    # (impesFoam's dSmax, which defaults to a zero time step) breaks the case
+    # written from it
+    chosen = [cases[0][-1]] if cases and not cases[0][0] and not cases[0][1] else [e[-1] for e in cases[:top]]
     if not chosen:
         return empty
     budget = 12000 // len(chosen)

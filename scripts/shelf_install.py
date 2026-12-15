@@ -155,10 +155,13 @@ def install(name: str, openfoam_path: str, jobs: int, timeout: int) -> Dict[str,
             rc = -9
     tail = log.read_text(errors="replace")[-3000:]
     check = verify(solver, bdir, env)
+    # A build command that failed is never "built", even when programs from
+    # an earlier build are still in bin/.
+    problems = ([f"the build command exited {rc}"] if rc != 0 else []) + check["problems"]
     return shelf.write_record(
-        name, profile, status="built" if check["ok"] else "failed", version=profile["label"],
+        name, profile, status="built" if check["ok"] and rc == 0 else "failed", version=profile["label"],
         ref=entry["ref"], build=entry["build"], build_rc=rc, build_log=str(log),
-        build_log_tail=tail[-1500:], provides=check["found"], problems=check["problems"], checks=[])
+        build_log_tail=tail[-1500:], provides=check["found"], problems=problems, checks=[])
 
 
 def main() -> int:
