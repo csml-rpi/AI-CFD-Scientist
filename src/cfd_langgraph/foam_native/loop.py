@@ -921,6 +921,27 @@ def _default_solver(name: str) -> str:
     return solver_command(get_profile(), name)
 
 
+def _perlmutter_may_run(case_dir: Optional[Path] = None, solver: str = "") -> bool:
+    """Whether this study may send the case to Perlmutter: submitting is on,
+    and the case uses no solver the agent added. An agent-added solver is
+    built and tested on this machine only and its cases run only here
+    (cfd_langgraph.shelf_agent; hpc.perlmutter.submit_case refuses them), so
+    such a case is solved here as before, not prepared for a hand-off that
+    would be refused."""
+    if os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") != "1":
+        return False
+    try:
+        from cfd_langgraph import shelf_agent
+
+        if solver and solver in shelf_agent.agent_names():
+            return False
+        if case_dir is not None and shelf_agent.named_by_case(Path(case_dir)):
+            return False
+    except Exception:  # noqa: BLE001 -- unreadable shelf: keep the case here
+        return False
+    return True
+
+
 def _solver_ran_no_steps(case_dir: Path, solver: str) -> bool:
     """Whether the solver's log ends normally without having advanced a time step
     (endTime at or before startTime)."""
@@ -2879,7 +2900,7 @@ def run_foam_case(
     # failed run and sent back for repair, and no case ever reached the pace
     # stop that hands it to the hpc-runner
     # (pitching_wing_rans_vs_iddes_20261214, case_001-003).
-    if os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") == "1":
+    if _perlmutter_may_run(solver=case_info.get("case_solver") or ""):
         solver_notes += (
             f"\n\nWhere the case runs: its Allrun is run here, on this workstation ({os.cpu_count()} "
             "cores), with no batch system, and does only the light steps: checks (checkMesh), "
@@ -3218,7 +3239,7 @@ def run_foam_case(
             # written rather than made cheaper. Without this the stop's own
             # advice (a shorter endTime, a larger time step, fewer cells) was
             # the only way forward offered, and following it changes the study.
-            if os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") == "1":
+            if _perlmutter_may_run(case_dir, case_info.get("case_solver") or ""):
                 time_up = ("At its pace this case cannot finish on this machine. This study can run "
                            "cases on NERSC Perlmutter, so the case was left as written, not made "
                            "cheaper: if it is set up as its requirement asks, it is ready for the "
@@ -3253,7 +3274,7 @@ def run_foam_case(
         # Read as a failure, every case of the pitching-wing study was sent back
         # for repair run after run, and none reached Perlmutter
         # (pitching_wing_rans_vs_iddes_20261214, case_001-003).
-        if (os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") == "1" and returncode == 0
+        if (returncode == 0 and _perlmutter_may_run(case_dir, case_info["case_solver"])
                 and not _has_fatal(case_dir) and not mesh_check_errors(case_dir)
                 and (not solver_log.is_file() or _solver_ran_no_steps(case_dir, case_info["case_solver"]))):
             prepared_for_hpc = True

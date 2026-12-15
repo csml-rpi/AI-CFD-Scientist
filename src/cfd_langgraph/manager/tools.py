@@ -11258,9 +11258,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 return {"case_id": case_id, "error": "post_only: this case has no Allrun.post. Redo its "
                         "post-processing with a script in the study folder run by run_python."}
             post = foam_native.loop.run_post_with_repairs(
-                foam_llm, post_case, _canonical_requirement(case_id)[0],
+                foam_llm(), post_case, _canonical_requirement(case_id)[0],
                 case_env(settings.openfoam_path, post_case), 3600)
-                foam_llm(), post_case, _canonical_requirement(case_id)[0], case_env(settings.openfoam_path), 3600)
             post_record["post_processing"] = {**post, "post_only": True}
             # The record keeps the time the run ended: what was changed after
             # that is carried into the next run (_edited_since_run), and an
