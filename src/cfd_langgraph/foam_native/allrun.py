@@ -346,7 +346,11 @@ def build_mesh_and_solve_allrun(case_solver: str, *, max_procs: int = MAX_PROCS,
         *(["runApplication setFields"] if case_dir is not None and not mesh_given
           and (Path(case_dir) / "system" / "setFieldsDict").is_file() else []),
         *[f"runApplication {program}" for program in runtime.get("before", [])],
-        "cells=$(sed -n 's/.*nCells:[ ]*\\([0-9]*\\).*/\\1/p' constant/polyMesh/owner | head -1)",
+        # owner or owner.gz: a mesh written compressed has no plain owner, and
+        # reading only that gave 0 cells and a serial run of a 5.3-million-cell
+        # case (pitching_wing_rans_vs_iddes_20261214).
+        "cells=$({ cat constant/polyMesh/owner 2>/dev/null || gzip -dc constant/polyMesh/owner.gz 2>/dev/null; } "
+        "| sed -n 's/.*nCells:[ ]*\\([0-9]*\\).*/\\1/p' | head -1)",
         f"np=$(( ${{cells:-0}} / {int(cells_per_proc)} ))",
         f'[ "$np" -gt {int(max_procs)} ] && np={int(max_procs)}',
     ]

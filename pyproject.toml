@@ -29,6 +29,7 @@ dependencies = [
     "langgraph-checkpoint-sqlite>=2.0",
     "prompt_toolkit>=3.0.43",
     "sympy>=1.14",
+    "pysindy>=2.1",
 ]
 
 [project.scripts]
