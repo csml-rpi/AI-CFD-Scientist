@@ -49,14 +49,20 @@ describe exactly what it reads.
 Reply with one JSON object:
 {{"seeds": [every seed number the study requires a result to have],
   "sets": [{{"name": "<evaluation set name, as the scorer names it>",
-             "files": ["<file name with {{seed}} where the seed number goes>", ...]}}],
+             "files": ["<file name with {{seed}} where the seed number goes>", ...],
+             "baseline_files": ["<only if the supplied baseline is one unseeded result: this set's
+                                 file names exactly as the baseline has them>", ...]}}],
   "timing": null, or {{"file": "<file name with {{seed}}>",
+                      "baseline_file": "<only for an unseeded baseline: its timing file's name>",
                       "seconds": {{"<key>": "<name of the set whose prediction time it holds>"}},
                       "text": {{"<key>": "<what the text describes>"}}}}}}
 Rules: every file the scorer reads for one seed appears exactly once, either in one set's files
 or as the timing file. File names are relative to the folder the scorer is given. Use "timing"
 only for a file whose numbers the run measures itself; "seconds" maps each such number to the
-evaluation set it times.
+evaluation set it times. "files" always carry {{seed}}: they name what each seed of a candidate
+writes. When the supplied baseline is a single result whose file names carry no seed number
+(a deterministic method run once), also give "baseline_files" (and "baseline_file" for timing)
+naming the baseline's own files for the same content; leave them out otherwise.
 
 TASK BRIEF:
 {brief}
@@ -124,11 +130,25 @@ def check_spec(spec: Dict[str, Any], baseline_dir: Path) -> List[str]:
     if problems:
         return problems
     present = [s for s in range(0, 100) if all((Path(baseline_dir) / file_name(p, s)).is_file() for p in patterns)]
-    if not present:
+    # A baseline that is one unseeded result (a deterministic method run once:
+    # PALMO's results/baseline_B0 holds predictions.csv, not pred_seed0.csv) is
+    # checked by the names it has, given per set as "baseline_files". Without
+    # this no spec could pass for such a baseline and the study never started
+    # (qwen_retest_20261215/palmo_r5, palmo_r6).
+    unseeded = [str(f) for s in sets for f in (s.get("baseline_files") or [])]
+    if not present and unseeded:
+        bad = [f for f in unseeded if "/" in f or not (Path(baseline_dir) / f).is_file()]
+        if bad or not all(s.get("baseline_files") for s in sets):
+            problems.append("'baseline_files' must name, for every set, files the supplied baseline "
+                            f"result holds (missing or not given: {bad or 'a set has none'}).")
+            return problems
+    if not present and not unseeded:
         problems.append("for no seed number does the supplied baseline result hold every file named "
-                        f"in 'sets' ({patterns}).")
+                        f"in 'sets' ({patterns}). If the baseline is one unseeded result, give each "
+                        "set's file names as it has them in 'baseline_files'.")
     elif timing:
-        tf = Path(baseline_dir) / file_name(str(timing["file"]), present[0])
+        tf = Path(baseline_dir) / (file_name(str(timing["file"]), present[0]) if present
+                                   else str(timing.get("baseline_file") or ""))
         try:
             doc = json.loads(tf.read_text())
         except (OSError, ValueError):

@@ -192,6 +192,19 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
     bad = json.loads(json.dumps(spec))
     bad["sets"][0]["files"] = ["preds_test_{seed}.npz"]
     check("a spec naming files the baseline lacks fails", pc.check_spec(bad, base))
+    # A baseline that is one unseeded result (PALMO's baseline_B0: predictions.csv).
+    one = Path(tempfile.mkdtemp())
+    (one / "predictions.csv").write_text("naca,alpha_deg,cl_pred\n3415,2,0.1\n")
+    single = {"seeds": [0, 1], "sets": [{"name": "test", "files": ["pred_seed{seed}.csv"],
+                                         "baseline_files": ["predictions.csv"]}], "timing": None}
+    check("an unseeded baseline passes when its files are named", pc.check_spec(single, one) == [],
+          pc.check_spec(single, one))
+    nobl = {"seeds": [0, 1], "sets": [{"name": "test", "files": ["pred_seed{seed}.csv"]}], "timing": None}
+    check("without baseline_files it fails and says how to fix it",
+          any("baseline_files" in p for p in pc.check_spec(nobl, one)), pc.check_spec(nobl, one))
+    wrong = json.loads(json.dumps(single))
+    wrong["sets"][0]["baseline_files"] = ["preds.csv"]
+    check("baseline_files the baseline lacks fail", pc.check_spec(wrong, one))
     (disc / pc.SPEC_FILE).write_text(json.dumps(spec))
 
     print("== 3. the builder and its checks")
