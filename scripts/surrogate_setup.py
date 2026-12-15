@@ -131,7 +131,9 @@ Rules:
    closer to being met — for example the worst (largest) ratio of each quantity to its
    target, which is below 1 exactly when every target is met. Define it precisely in
    computation_hint, including the target values it uses. Add each individual quantity as
-   a secondary metric.
+   a secondary metric, and also each one's own term of the combined quantity (in the
+   example, each quantity's ratio to its target, computed exactly as inside the primary),
+   so the term that sets the primary can be read off a result.
 4. If the brief requires statistics over repeated runs or seeds, state in computation_hint
    how each metric aggregates over them, and what it does when only a single run is
    present — a supplied baseline result may contain just one.

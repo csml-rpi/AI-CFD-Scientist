@@ -457,6 +457,110 @@ def build_study_mode_middleware(out_dir: Path) -> Any:
     return StudyModeTools()
 
 
+# Manager tool calls in an implementation study, since its last impl_run /
+# impl_verify / impl_continue, after which each result says what the pipeline's
+# next step is; and how many more before every other tool is refused until that
+# step is taken. Measured on sa_production_term: Codex made at most 2 calls
+# between pipeline steps, Gemini Flash at most 5, and Qwen3.8-27B runs that went
+# on to the next step on their own at most 30 (r2, reading the starter before
+# impl_run). qwen_27b_nothink/sa_production_term_r3 instead paged through a mesh
+# file for 2,535 calls after its second impl_verify, with impl_continue pending;
+# every read had a different offset, so the identical-call guard never fired.
+_IMPL_NO_PROGRESS_NOTE = int(os.environ.get("CFD_SCIENTIST_IMPL_NO_PROGRESS_NOTE") or 40)
+_IMPL_NO_PROGRESS_REFUSE = int(os.environ.get("CFD_SCIENTIST_IMPL_NO_PROGRESS_REFUSE") or 20)
+# The calls that move the pipeline on. impl_status only reads where it stands
+# and is exempt from the identical-call guard, so it neither resets the count
+# nor is ever refused: it is how the next step can be looked up.
+_IMPL_PIPELINE_TOOLS = {"impl_run", "impl_verify", "impl_continue"}
+
+
+def build_impl_progress_middleware(out_dir: Path) -> Any:
+    """In an implementation study, keep the manager on the pipeline: after
+    ``_IMPL_NO_PROGRESS_NOTE`` tool calls without impl_run/impl_verify/
+    impl_continue, every result carries the pending step (from the files on
+    disk, as impl_status computes it); ``_IMPL_NO_PROGRESS_REFUSE`` calls later,
+    every other tool is refused with that step until a pipeline call is made.
+    Other kinds of study are untouched."""
+    import json as _json
+    import threading
+
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.messages import ToolMessage
+
+    from .tools import impl_next_step
+
+    lock = threading.Lock()
+    count = {"since_step": 0}
+
+    def _implementation() -> bool:
+        try:
+            doc = _json.loads((Path(out_dir) / "study_mode.json").read_text())
+            return str(doc.get("mode", "")).lower() == "implementation"
+        except (OSError, ValueError, AttributeError):
+            return False
+
+    def _step_text(n: int) -> str:
+        step = impl_next_step(out_dir)
+        if step["tool"]:
+            return (f"{n} tool calls since the last pipeline step, and the study has not moved on. "
+                    f"The pending step is {step['tool']}: {step['text']}")
+        return (f"{n} tool calls since the last pipeline step. The pipeline has nothing left to "
+                f"run: {step['text']} Do it in your reply; no further tool call is needed.")
+
+    def _before(request: Any) -> Any:
+        """None to run the call as asked, a note to add to its result, or a
+        refusal ToolMessage."""
+        name = str((request.tool_call or {}).get("name") or "")
+        if not _implementation():
+            return None
+        with lock:
+            if name in _IMPL_PIPELINE_TOOLS:
+                count["since_step"] = 0
+                return None
+            if name == "impl_status":
+                return None
+            count["since_step"] += 1
+            n = count["since_step"]
+        if n < _IMPL_NO_PROGRESS_NOTE:
+            return None
+        refuse_at = _IMPL_NO_PROGRESS_NOTE + _IMPL_NO_PROGRESS_REFUSE
+        if n >= refuse_at:
+            print(f"  ⛔ {name}: {n} manager calls without a pipeline step — refused", flush=True)
+            return ToolMessage(
+                content=(f"[BLOCKED: not run. {_step_text(n)} Until that step is taken, tools other "
+                         "than impl_run, impl_verify, impl_continue and impl_status are not run.]"),
+                tool_call_id=request.tool_call.get("id", ""), name=name, status="error")
+        return (f"\n\n[{_step_text(n)} After {refuse_at - n} more calls without a pipeline step, "
+                "other tools will not be run until it is taken.]")
+
+    def _with_note(result: Any, note: str) -> Any:
+        if not isinstance(result, ToolMessage):
+            return result
+        content = result.content
+        if isinstance(content, str):
+            content = content + note
+        else:
+            content = [*content, {"type": "text", "text": note.strip()}]
+        return result.model_copy(update={"content": content})
+
+    class ImplPipelineProgress(AgentMiddleware):
+        def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+            decision = _before(request)
+            if isinstance(decision, ToolMessage):
+                return decision
+            result = handler(request)
+            return _with_note(result, decision) if decision else result
+
+        async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+            decision = _before(request)
+            if isinstance(decision, ToolMessage):
+                return decision
+            result = await handler(request)
+            return _with_note(result, decision) if decision else result
+
+    return ImplPipelineProgress()
+
+
 def build_manager(
     settings: Settings, out_dir: Path
 ) -> Tuple[Any, contextlib.ExitStack]:
@@ -568,7 +672,7 @@ def build_manager(
             + built["hpc_tools"],
             refusal_stop=_MANAGER_REFUSAL_STOP, status_file=out_dir / "stuck.json",
         )
-        + [build_study_mode_middleware(out_dir)],
+        + [build_study_mode_middleware(out_dir), build_impl_progress_middleware(out_dir)],
         # Every manager tool is watched for a Ctrl-C-requested pause (see
         # control.py) — cost-free until GLOBAL_INTERRUPT is actually set, and
         # the pause always lands *before* a tool runs, never mid-call, so

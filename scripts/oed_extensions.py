@@ -134,13 +134,18 @@ def _message_text(message: Any) -> str:
 _LLM_HEARTBEAT_EVERY_S = 5.0
 
 
-def _stream_with_heartbeat(llm: Any, msgs: List[Any], queue: Any) -> Any:
-    """Make the call as a stream, telling the parent process it is still receiving.
+class _LLMCallCut(Exception):
+    """Raised inside a call's worker thread once the waiting caller has cut it off."""
 
-    A provider that streams sends pieces while it writes, so the parent can tell
+
+def _stream_with_heartbeat(llm: Any, msgs: List[Any], queue: Any, stop: Any = None) -> Any:
+    """Make the call as a stream, telling the waiting caller it is still receiving.
+
+    A provider that streams sends pieces while it writes, so the caller can tell
     a long answer from a dead call. A chat model that does not implement
     streaming yields one piece when it finishes, which is exactly how the call
-    behaved before.
+    behaved before. Once ``stop`` (a threading.Event) is set the stream is
+    closed at its next piece, so a call that was cut off stops downloading.
     """
     import time as _t
 
@@ -148,6 +153,8 @@ def _stream_with_heartbeat(llm: Any, msgs: List[Any], queue: Any) -> Any:
     last_beat = 0.0
     try:
         for chunk in llm.stream(msgs):
+            if stop is not None and stop.is_set():
+                raise _LLMCallCut("the caller cut this call off")
             raw = chunk if raw is None else raw + chunk
             now = _t.time()
             if now - last_beat >= _LLM_HEARTBEAT_EVERY_S:
@@ -160,22 +167,24 @@ def _stream_with_heartbeat(llm: Any, msgs: List[Any], queue: Any) -> Any:
     return raw
 
 
-def _llm_worker(msgs_pickle: bytes, model: str, temp: float, queue: Any) -> None:
-    """Child-process worker for `_llm_invoke`. Defined at module scope so the
-    `fork` multiprocessing context can locate it cleanly. The result is
-    pushed onto `queue` as a (kind, payload) tuple where kind is 'ok' or 'err'.
+def _llm_worker(msgs_in: List[Tuple[str, str]], model: str, temp: float, queue: Any,
+                stop: Any = None) -> None:
+    """Worker-thread body of `_llm_invoke`. The result is pushed onto `queue`
+    as a (kind, payload) tuple where kind is 'ok' or 'err' ('beat' while a
+    stream is arriving). ``stop`` is set by the caller when it cuts the call.
     """
     try:
         from langchain_core.messages import HumanMessage, SystemMessage  # type: ignore
         from cfd_langgraph.llm.factory import create_langchain_llm  # type: ignore
-        msgs_in = _pickle.loads(msgs_pickle)
         msgs = []
         for role, content in msgs_in:
             cls = SystemMessage if role == "system" else HumanMessage
             msgs.append(cls(content=content))
         llm = create_langchain_llm(model=model, temperature=temp)
-        raw = _stream_with_heartbeat(llm, msgs, queue)
+        raw = _stream_with_heartbeat(llm, msgs, queue, stop)
         text = _message_text(raw)
+        if not text and stop is not None and stop.is_set():
+            raise _LLMCallCut("the caller cut this call off")
         if not text:
             # Gemini 3 answers a prompt that *describes* a tool-call protocol
             # (this module's proposer/verifier loops all do) by attempting a
@@ -219,118 +228,103 @@ def _llm_worker(msgs_pickle: bytes, model: str, temp: float, queue: Any) -> None
 
 import os as _os
 
-# How long a streaming call may go quiet before it is treated as dead, and the
-# outer bound on any single call. The old cap measured total time, which kills
-# answers that are still arriving: malmo_qwen38max_openrouter_20260912 lost every
-# scoring-wrapper attempt to it, four per setup, three setups over.
+# How long a streaming call may go quiet, once it has started answering, before
+# it is treated as dead. A stream that is still arriving is otherwise allowed
+# its caller's whole timeout_s.
 _LLM_SILENCE_S = int(_os.environ.get("CFD_SCIENTIST_LLM_SILENCE_S", "180"))
-_LLM_CEILING_S = int(_os.environ.get("CFD_SCIENTIST_LLM_CEILING_S", "3600"))
+# Once a call is answering, how long the whole answer may take. ``timeout_s``
+# bounds only the wait for the first output: a small model writing a long
+# adapter script was cut mid-answer at 600 s (malmo_qwen38max_openrouter_20260912).
+_LLM_TOTAL_S = int(_os.environ.get("CFD_SCIENTIST_LLM_TOTAL_S", "3600"))
 
 
-def _kill_llm_child(p: Any) -> List[int]:
-    """Stop the fork child and anything it spawned; return the reaped pids."""
-    # SIGTERM then SIGKILL the python fork-child. The child may have spawned a
-    # SDK subprocess (e.g. claude-code's `claude` binary). Killing only the
-    # python parent leaves the SDK reparented to init, consuming session
-    # resources (we have observed this in the wild). So before we terminate the
-    # python child, snapshot its descendants and reap them via SIGKILL.
-    descendants: List[int] = []
+def _llm_call_label(depth: int = 2) -> str:
+    """Which call this is, for the log: the calling module, function and line."""
     try:
-        child_pid = p.pid
-        if child_pid is not None:
-            import subprocess as _sub
-            out = _sub.run(["pgrep", "-P", str(child_pid)], capture_output=True, text=True, timeout=2)
-            descendants = [int(x) for x in out.stdout.split() if x.isdigit()]
-            # Recurse one level: each direct child may have its own descendants.
-            for d in list(descendants):
-                out2 = _sub.run(["pgrep", "-P", str(d)], capture_output=True, text=True, timeout=2)
-                descendants.extend(int(x) for x in out2.stdout.split() if x.isdigit())
+        frame = sys._getframe(depth)
+        return f"{Path(frame.f_code.co_filename).stem}.{frame.f_code.co_name}:{frame.f_lineno}"
     except Exception:
-        pass
-    p.terminate()
-    p.join(timeout=5)
-    if p.is_alive():
-        p.kill()
-        p.join(timeout=2)
-    if descendants:
-        import signal as _signal
-        for d in descendants:
-            try:
-                _os.kill(d, _signal.SIGKILL)
-            except Exception:
-                pass
-    return descendants
+        return "unknown caller"
 
 
 def _llm_invoke(messages: List[Tuple[str, str]], temperature: float = 0.0,
-                timeout_s: int = 600) -> str:
-    """Single-shot LLM call in a forked child. messages = [(role, content), ...]
+                timeout_s: int = 600, label: str = "") -> str:
+    """Single-shot LLM call, made in this process. messages = [(role, content), ...]
     with role in {'system','user'}. Returns content string.
 
-    ``timeout_s`` bounds the wait for the FIRST piece of output. Once a
-    streaming provider has started answering, the call is cut only if it goes
-    silent for _LLM_SILENCE_S, or is still running at _LLM_CEILING_S. A model
-    that does not stream sends its single piece at the end, so for it
-    ``timeout_s`` remains the whole budget, as before. On a cut the child and its
-    descendants are killed. Raises:
+    ``timeout_s`` bounds the wait for the first output. Once answering, the call
+    may take up to _LLM_TOTAL_S in all (at least ``timeout_s``), and is cut
+    sooner if it goes silent for _LLM_SILENCE_S. The call runs on a
+    worker thread so the wait can be cut; a cut stream is closed at its next
+    piece. Every cut and every failure is printed with the call's name (``label``,
+    default the calling function and line) and the elapsed time.
+
+    It used to fork a child process per call, allow 600 s to the first output and
+    up to 3600 s in all, and kill the child without a word: on the Qwen PALMO
+    runs one oed_propose_candidates step took 9,797 s (palmo_r2) and the log
+    said nothing about which call had spent it.
+
+    Raises:
       - ``TimeoutError`` when the call is cut off (the message says why).
-      - ``RuntimeError`` if the child terminates without producing output, or
-        if the child raised an exception.
+      - ``RuntimeError`` if the model raised or returned no content.
     """
+    import contextvars as _cv
     import queue as _queue
+    import threading as _threading
     import time as _time
 
     from cfd_langgraph.config import get_settings  # type: ignore
+    label = label or _llm_call_label()
     model = get_settings().model
-    ctx = _mp.get_context("fork")
-    q = ctx.Queue()
-    p = ctx.Process(
-        target=_llm_worker,
-        args=(_pickle.dumps(messages), model, temperature, q),
+    q: "_queue.Queue[Tuple[str, Any]]" = _queue.Queue()
+    stop = _threading.Event()
+    # Run inside a copy of this context, so token accounting files the call
+    # under the stage and tool that made it.
+    ctx = _cv.copy_context()
+    worker = _threading.Thread(
+        target=ctx.run, args=(_llm_worker, list(messages), model, temperature, q, stop),
+        name=f"llm-call {label}", daemon=True,
     )
     started = _time.time()
-    ceiling_at = started + max(_LLM_CEILING_S, timeout_s)
-    p.start()
-    first_output = None
+    first_deadline = started + max(1, int(timeout_s))
+    total_deadline = started + max(int(timeout_s), _LLM_TOTAL_S)
+    worker.start()
     last_output = None
     outcome = None
     why = ""
     while outcome is None:
         now = _time.time()
-        if first_output is None:
-            limit, why = started + timeout_s, f"no output within {timeout_s}s"
-        elif last_output + _LLM_SILENCE_S < ceiling_at:
-            limit, why = last_output + _LLM_SILENCE_S, f"silent for {_LLM_SILENCE_S}s after it started answering"
+        if last_output is None:
+            limit, why = first_deadline, f"no output within its {int(timeout_s)}s timeout"
         else:
-            limit, why = ceiling_at, f"still answering after {int(ceiling_at - started)}s"
+            limit, why = total_deadline, f"no complete answer within {int(total_deadline - started)}s"
+            if last_output + _LLM_SILENCE_S < total_deadline:
+                limit, why = last_output + _LLM_SILENCE_S, f"silent for {_LLM_SILENCE_S}s after it started answering"
         if now >= limit:
             break
         try:
             kind, payload = q.get(timeout=max(0.05, min(5.0, limit - now)))
         except _queue.Empty:
-            if p.is_alive():
+            if worker.is_alive():
                 continue
             try:
                 kind, payload = q.get(timeout=1.0)
             except _queue.Empty:
-                p.join(timeout=1)
-                raise RuntimeError("LLM child terminated without producing output")
+                kind, payload = "err", "the call ended without producing output"
         if kind == "beat":
             last_output = _time.time()
-            if first_output is None:
-                first_output = last_output
             continue
         outcome = (kind, payload)
+    elapsed = _time.time() - started
     if outcome is None:
-        descendants = _kill_llm_child(p)
-        raise TimeoutError(
-            f"LLM call cut off: {why}; SDK subprocess killed "
-            f"(reaped {len(descendants)} descendant pids)"
-        )
-    p.join(timeout=5)
+        stop.set()
+        print(f"[LLM] call {label} cut off after {elapsed:.0f}s: {why}", flush=True)
+        raise TimeoutError(f"LLM call {label} cut off after {elapsed:.0f}s: {why}")
     kind, payload = outcome
     if kind == "err":
-        raise RuntimeError(f"LLM child raised: {payload}")
+        first = str(payload).strip().splitlines()[0] if str(payload).strip() else "no detail"
+        print(f"[LLM] call {label} failed after {elapsed:.0f}s: {first[:300]}", flush=True)
+        raise RuntimeError(f"LLM call {label} raised: {payload}")
     return payload
 
 

@@ -1126,8 +1126,9 @@ def build_loop_control_middleware(*, refusal_stop: Optional[int] = None,
         streak = stuck((state or {}).get("messages", []), refusal_stop)
         if not streak:
             return None
-        reason = (f"Stopped: {streak} of the recent tool calls were refused as repeats of calls "
-                  "already made, so this run is stuck. Nothing done before is lost.")
+        reason = (f"Stopped: {streak} of the recent tool calls were refused (repeats of calls "
+                  "already made, or calls made while a required pipeline step was pending), so "
+                  "this run is stuck. Nothing done before is lost.")
         print(f"  ⛔ {reason}", flush=True)
         if status_file is not None:
             try:

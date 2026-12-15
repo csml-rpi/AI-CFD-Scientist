@@ -253,8 +253,10 @@ with tempfile.TemporaryDirectory() as tmp:
           [("probe_stage", "fake/model-a"), ("probe_stage/probe_nested", "fake/model-b")])
     check("plain, structured, streamed and forked calls all logged in the stage",
           sum(1 for x in r if x["stage"] == "probe_stage"), 4)
-    check("the forked child is logged under the same stage",
-          len({x["pid"] for x in r if x["stage"] == "probe_stage"}) >= 2, True)
+    # _llm_invoke runs in-process now (a worker thread, not a forked child):
+    # its call is filed under the stage that made it, from the same process.
+    check("the _llm_invoke call is logged under the same stage, in-process",
+          len({x["pid"] for x in r if x["stage"] == "probe_stage"}), 1)
     t = totals(study)["by_stage"]
     check("by_stage x by_model: nested stage used only model-b",
           sorted(t["probe_stage/probe_nested"]["by_model"]), ["fake/model-b"])

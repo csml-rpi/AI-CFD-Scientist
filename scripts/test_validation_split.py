@@ -352,6 +352,10 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
           rec.get("ok") and rec.get("score") and "validation" in str(rec.get("scored_on")), rec)
     card = json.loads((cand / "validation_score.json").read_text()) if (cand / "validation_score.json").is_file() else {}
     check("its folder holds the aggregate validation score", card.get("value") is not None and "metrics" in card, card)
+    # This scorer reports one metric and no block holding its value with a
+    # spread, so nothing is added: no components, no binding, no per-seed.
+    check("score parts are not invented when the scorer emits none",
+          not ({"components", "binding", "per_seed"} & set(card)) and "duplicate_of" in card, card)
     check("the scorer's full output is kept where candidates cannot read it",
           (view["scores"] / "cand_a" / "summary.json").is_file() and not (cand / "scorer_output").exists(),
           [str(x) for x in view["private"].rglob("*") if "scores" in str(x)] + [str(rec.get("metric_vector"))[:600]])

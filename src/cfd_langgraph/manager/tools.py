@@ -1291,6 +1291,154 @@ def _stage_submission(candidate_path: Path, files: List[Path]) -> Path:
     return stage
 
 
+# What the harness itself writes into a fitted-model candidate's folder: its
+# records of the build and the score, and the folders it stages and scores in.
+# None of it is a prediction the candidate made.
+_HARNESS_CANDIDATE_ENTRIES = frozenset({
+    "agentic_result.json", "agentic_result.previous.json", "agentic_trajectory.log",
+    "candidate_record.json", "candidate_invocation.json", "candidate_attempts.json",
+    "unclean_finish_diagnosis.json", "validation_score.json", "run_result.json",
+    "evaluation_run_result.json", "scored_submission", "scorer_output", "framework_scored",
+})
+
+
+def _unfinished_prediction_sets(candidate_path: Path, execution_doc: Dict[str, Any],
+                                prefer_suffixes: Any = ()) -> List[List[Path]]:
+    """The sets of files a fitted-model candidate's build wrote that could each
+    be one prediction set, newest first.
+
+    The files are the ones the study's file ledger records under the candidate's
+    folder (who wrote what), plus the prediction files the build's own result
+    lists; the harness's own records are left out. A set is the data files of one
+    kind (suffix) in one folder. Whether a set is complete is NOT decided here:
+    the study's scorer decides, exactly as it does for every candidate. Sets of a
+    suffix the scorer has accepted before in this study (``prefer_suffixes``) are
+    tried first, so its runs are not spent on a folder of logs."""
+    candidate_path = Path(candidate_path).resolve()
+    found: Dict[Path, None] = {}
+    root = file_ledger.root_of(candidate_path)
+    if root is not None:
+        base = file_ledger.rel(root, candidate_path).rstrip("/") + "/"
+        for entry in file_ledger.entries(root):
+            path = str(entry.get("path", ""))
+            if (entry.get("event") in ("created", "changed", "noted") and path.startswith(base)
+                    and file_ledger.kind(path) == "record"):
+                found[(Path(root) / path).resolve()] = None
+    doc = execution_doc if isinstance(execution_doc, dict) else {}
+    for listed in doc.get("prediction_files") or []:
+        found[Path(str(listed)).resolve()] = None
+    groups: Dict[Tuple[Path, str], List[Path]] = {}
+    newest: Dict[Tuple[Path, str], float] = {}
+    for path in found:
+        try:
+            rel = path.relative_to(candidate_path)
+            st = path.stat()
+        except (ValueError, OSError):
+            continue
+        if not rel.parts or rel.parts[0] in _HARNESS_CANDIDATE_ENTRIES or not path.is_file() or st.st_size == 0:
+            continue
+        key = (path.parent, path.suffix)
+        groups.setdefault(key, []).append(path)
+        newest[key] = max(newest.get(key, 0.0), st.st_mtime)
+    preferred = set(prefer_suffixes or ())
+    order = sorted(groups, key=lambda k: (k[1] not in preferred, -newest[k]))
+    return [sorted(groups[k]) for k in order]
+
+
+def _prediction_set_sha256(files: List[Path]) -> Optional[str]:
+    """One digest for a set of prediction files: the digest of their contents'
+    sorted digests. Names and order do not enter it, so the same predictions
+    saved under other names are the same set."""
+    digests: List[str] = []
+    for f in files:
+        h = hashlib.sha256()
+        try:
+            with open(f, "rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(block)
+        except OSError:
+            return None
+        digests.append(h.hexdigest())
+    if not digests:
+        return None
+    return hashlib.sha256("\n".join(sorted(digests)).encode()).hexdigest()
+
+
+def _score_components(metrics: Dict[str, Any], specs: List[Dict[str, Any]], primary: str,
+                      scorer_output: Optional[Path]) -> Dict[str, Any]:
+    """The parts behind a fitted-model candidate's one score, from what the
+    study's scorer emitted for it.
+
+    components: every other metric the scorer reported for this candidate.
+    binding: the component whose value equals the primary's, when one does (a
+      primary that is the worst of its parts is set by that part).
+    per_seed: for each reported metric, the block of the scorer's own JSON output
+      that holds that exact value beside its other statistics (its spread over
+      seeds, under the names the scorer gives them), copied as written, with where
+      it was found; plus worst_seed_minus_mean_in_std when the block names mean,
+      std and the metric's worst end (max for a metric to minimise, min for one
+      to maximise). A value found in more than one different block is left out
+      rather than guessed."""
+    def _num(v: Any) -> Optional[float]:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return float(v) if math.isfinite(float(v)) else None
+
+    values = {str(k): _num(v) for k, v in (metrics or {}).items()}
+    values = {k: v for k, v in values.items() if v is not None}
+    if not values:
+        return {}
+    out: Dict[str, Any] = {}
+    components = {k: v for k, v in values.items() if k != primary}
+    if components:
+        out["components"] = components
+    if primary in values and components:
+        top = values[primary]
+        same = [k for k, v in components.items() if math.isclose(v, top, rel_tol=1e-9, abs_tol=0.0)]
+        if len(same) == 1:
+            out["binding"] = same[0]
+
+    blocks: List[Tuple[str, Dict[str, float]]] = []
+
+    def _walk(node: Any, where: str) -> None:
+        if isinstance(node, dict):
+            nums = {str(k): _num(v) for k, v in node.items()}
+            nums = {k: v for k, v in nums.items() if v is not None}
+            if len(nums) >= 3:
+                blocks.append((where, nums))
+            for k, v in node.items():
+                _walk(v, f"{where}.{k}")
+        elif isinstance(node, list):
+            for i, v in enumerate(node[:200]):
+                _walk(v, f"{where}[{i}]")
+
+    if scorer_output is not None and Path(scorer_output).is_dir():
+        for doc_path in sorted(Path(scorer_output).rglob("*.json"))[:20]:
+            try:
+                if doc_path.stat().st_size > 5_000_000:
+                    continue
+                _walk(json.loads(doc_path.read_text(encoding="utf-8", errors="ignore")), doc_path.name)
+            except (OSError, ValueError):
+                continue
+    direction = {str(s.get("name")): str(s.get("direction") or "min") for s in specs or [] if isinstance(s, dict)}
+    per_seed: Dict[str, Any] = {}
+    for name, value in values.items():
+        hits = {json.dumps(nums, sort_keys=True): (where, nums) for where, nums in blocks
+                if any(math.isclose(v, value, rel_tol=1e-9, abs_tol=0.0) for v in nums.values())}
+        if len(hits) != 1:
+            continue
+        where, nums = next(iter(hits.values()))
+        entry: Dict[str, Any] = {"found_at": where, **nums}
+        worst = nums.get("min" if direction.get(name) == "max" else "max")
+        if worst is not None and nums.get("mean") is not None and nums.get("std"):
+            entry["worst_seed_minus_mean_in_std"] = (
+                (worst - nums["mean"]) / nums["std"] * (-1.0 if direction.get(name) == "max" else 1.0))
+        per_seed[name] = entry
+    if per_seed:
+        out["per_seed"] = per_seed
+    return out
+
+
 def _surrogate_null_score_evidence(candidate_path: Path, execution_doc: Dict[str, Any],
                                    score_error: str,
                                    metric_vector: Optional[Dict[str, Any]]) -> str:
@@ -4058,6 +4206,31 @@ def _read_json(path: Path) -> Optional[Any]:
         return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
+
+
+def impl_next_step(out_dir: Path) -> Dict[str, Any]:
+    """An implementation study's next pipeline step, read from its files on disk:
+    ``{"tool": name or "", "text": what to do}``. ``tool`` is "" once the
+    pipeline has nothing left to run and the verdict is to be reported."""
+    work = Path(out_dir) / "implementation"
+    result_path = work / "agentic_result.json"
+    result = _read_json(result_path) or {}
+    checked = _read_json(work / "verification_result.json") or {}
+    used = int((_read_json(work / "attempts.json") or {}).get("continuations_used", 0) or 0)
+    if not (work / "agentic_trajectory.log").is_file():
+        return {"tool": "impl_run", "text": "Call impl_run(topic)."}
+    result_time = (datetime.fromtimestamp(result_path.stat().st_mtime, timezone.utc).isoformat()
+                   if result_path.is_file() else "")
+    if not checked or (result and str(checked.get("checked_at", "")) < result_time):
+        return {"tool": "impl_verify", "text": "Call impl_verify: the latest attempt has not been checked."}
+    if checked.get("accepted"):
+        return {"tool": "", "text": "Accepted. Report the verdict."}
+    if not (checked.get("verdict") or {}).get("ok", True):
+        return {"tool": "impl_verify", "text": "No verdict was reached; call impl_verify again."}
+    if used < _IMPL_CONTINUATIONS:
+        return {"tool": "impl_continue", "text": (
+            "Not accepted: impl_continue(extra_seconds, guidance) with the verdict's next steps.")}
+    return {"tool": "", "text": "Not accepted and no continuations left: report the verdict as it stands."}
 
 
 def _named_file_tokens(text: str) -> set:
@@ -8868,18 +9041,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             "continuations_used": used,
             "continuations_remaining": max(0, _IMPL_CONTINUATIONS - used),
         }
-        if not started:
-            out["next_step"] = "Call impl_run(topic)."
-        elif not checked or (result and str(checked.get("checked_at", "")) < str(
-                datetime.fromtimestamp((work / "agentic_result.json").stat().st_mtime, timezone.utc).isoformat()
-                if (work / "agentic_result.json").is_file() else "")):
-            out["next_step"] = "Call impl_verify: the latest attempt has not been checked."
-        elif checked.get("accepted"):
-            out["next_step"] = "Accepted. Report the verdict."
-        elif used < _IMPL_CONTINUATIONS:
-            out["next_step"] = "Not accepted: impl_continue(extra_seconds, guidance) with the verdict's next steps."
-        else:
-            out["next_step"] = "Not accepted and no continuations left: report the verdict as it stands."
+        out["next_step"] = impl_next_step(out_dir)["text"]
         return out
 
     def oed_prepare_baseline(
@@ -13389,6 +13551,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         disc_dir = _oed_disc_dir()
         candidate_path_guard = Path(candidate_dir).expanduser().resolve()
         standing = _read_json(candidate_path_guard / "unclean_finish_diagnosis.json") or {}
+        incomplete_refusal: Dict[str, Any] = {}
         if standing.get("ok") and standing.get("model_is_complete") is False:
             # The precise failure this exists for: on run closure_20260826_codex
             # six candidates whose build agent died mid-fit each scored
@@ -13397,7 +13560,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             # closure ran at its class defaults. execution_ok was True and the
             # score was real, so no existing gate looked at them, and the
             # archive recorded six experiments that had never run.
-            return {
+            incomplete_refusal = {
                 "ok": False,
                 "error": (
                     "Refusing to score: the diagnosis of this candidate's unclean "
@@ -13417,6 +13580,12 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     "with this cause rather than scoring it."
                 ),
             }
+            # A fitted model whose build stopped may still have written a
+            # complete prediction set before it did; the study's scorer is
+            # asked about that below, and the refusal stands only if it finds
+            # none (see "a build stopped before it finished" below).
+            if _study_mode_value() != "surrogate" or _validation_scoring():
+                return incomplete_refusal
         bound = _read_json(disc_dir / "bound_comparators.json") or {}
         contract = _read_json(disc_dir / "objective_contract.json") or {}
         baseline = _read_json(disc_dir / "baseline_score.json") or {}
@@ -13720,6 +13889,73 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 except OSError as exc:
                     print(f"[oed] {candidate_path.name}: could not stage its prediction files "
                           f"({exc}); scoring its folder as it is.", flush=True)
+        # A build stopped before it finished -- killed at its limit, out of
+        # turns, crashed -- may already have written a complete prediction set,
+        # and used to score nothing (Qwen PALMO runs: cand_Fourier_Feature_NN
+        # killed with ten seed files written; others left complete sets only in
+        # scratch/). The newest set it wrote that the study's own scorer accepts
+        # is scored, and the record says so: never a clean finish. "Complete" is
+        # the scorer's answer, the same contract every candidate is held to.
+        unfinished: Dict[str, Any] = {}
+        rescued_mv: Optional[Dict[str, Any]] = None
+        if (surrogate and not validation and action_type == "code_mod" and not case_dirs
+                and (not execution_ok or incomplete_refusal)
+                and execution_doc.get("finished_cleanly") is not True
+                and _oedx is not None and bound and baseline.get("metric")):
+            accepted_suffixes = {Path(str(p)).suffix for h in (_read_json(disc_dir / "history.json") or [])
+                                 if isinstance(h, dict) and h.get("valid_case")
+                                 for p in (h.get("scored_submission_files") or [])}
+            try:
+                max_tries = int(os.environ.get("CFD_SCIENTIST_UNFINISHED_SET_TRIES") or 4)
+            except ValueError:
+                max_tries = 4
+            tried: List[Dict[str, Any]] = []
+            for files in _unfinished_prediction_sets(candidate_path, execution_doc, accepted_suffixes)[:max_tries]:
+                folder = str(files[0].parent)
+                try:
+                    stage = _stage_submission(candidate_path, files)
+                    mv_try = _oedx.compute_metric_vector(
+                        case_dir=stage, bound_comparators=bound,
+                        reference_file=(_reference_for_case(ref_files, case_path) if ref_files else candidate_path),
+                        output_dir=candidate_path / "scorer_output", scorer_view=None,
+                        metric_specs=specs, baseline_final_time=score_at_time)
+                    raw = (mv_try.get("metrics") or {}).get(str(baseline.get("metric")))
+                    accepted = raw is not None and math.isfinite(float(raw))
+                except Exception as exc:  # noqa: BLE001
+                    tried.append({"folder": folder, "files": len(files), "accepted": False,
+                                  "why": f"{type(exc).__name__}: {exc}"[:300]})
+                    continue
+                tried.append({"folder": folder, "files": len(files), "accepted": accepted})
+                if not accepted:
+                    continue
+                execution_ok, rescued_mv = True, mv_try
+                submission_files, submission_declared = files, False
+                scoring_dir_for[case_path] = stage
+                stopped = (execution_doc.get("aborted_reason") or execution_doc.get("error")
+                           or f"status {execution_doc.get('status')}, no closing report")
+                unfinished = {
+                    "scored_from_unfinished_build": True,
+                    "unfinished_build_scored_files": [str(f) for f in files],
+                    "unfinished_build_note": (
+                        f"NOT A CLEAN FINISH. The build stopped before it finished "
+                        f"({str(stopped).strip()[:300]}). Scored on the newest set of files it wrote that "
+                        f"the study's scorer accepted as a complete prediction set: {len(files)} file(s) "
+                        f"in {folder}. The model on disk may have changed after these were written."),
+                    "unfinished_build_sets_tried": tried,
+                }
+                if incomplete_refusal:
+                    unfinished["unfinished_build_diagnosis"] = {
+                        k: standing.get(k) for k in ("verdict", "cause", "model_is_complete")}
+                print(f"[oed] {candidate_path.name}: build did not finish; scoring the complete "
+                      f"prediction set it left in {folder} ({len(files)} files)", flush=True)
+                break
+            if not unfinished:
+                if tried:
+                    shutil.rmtree(candidate_path / "scored_submission", ignore_errors=True)
+                    print(f"[oed] {candidate_path.name}: build did not finish and the scorer accepted "
+                          f"none of the {len(tried)} file set(s) it left", flush=True)
+        if incomplete_refusal and not unfinished:
+            return incomplete_refusal
         per_case: Dict[str, Any] = {}
         if _oedx is not None and execution_ok and bound and (ref_files or surrogate) and all(p.is_dir() for p in scored_paths):
             try:
@@ -13733,7 +13969,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     case_time = score_at_time
                     if case_time is None and multi_case:
                         case_time = final_time_per_case.get(path.name)
-                    mv_one = _oedx.compute_metric_vector(
+                    # The unfinished-build set was just scored by the same call.
+                    mv_one = rescued_mv if rescued_mv is not None else _oedx.compute_metric_vector(
                         case_dir=scoring_dir_for.get(path, path),
                         bound_comparators=bound,
                         reference_file=(_reference_for_case(ref_files, path) if ref_files else candidate_path),
@@ -13869,13 +14106,41 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         # Another family only: a refinement that lands on its parent's coefficients
         # reproduces the parent's flow, which is a repeat, not an inert model
         # (gamma_dest_sep_shield_local_refine = gamma_destruction_sep_shield, 6.088%).
+        # A fitted model has no force history; what it produced is its prediction
+        # files. Byte-identical prediction files are the same result whatever
+        # the two candidates were called, in any family: on the Qwen PALMO runs
+        # PINN_Stall_Model_Refined repeated PINN_Sweep_Coefficients_Refined's ten
+        # files exactly, and Hyper_v10 repeated Hyper_v8's, each scored as new.
+        # Compared with every candidate scored before, recorded in history yet
+        # or not (a batch is recorded only once all of it is scored).
         same_flow_as = None
+        duplicate_of = None
+        prediction_sha = (_prediction_set_sha256(submission_files)
+                          if surrogate and submission_files else None)
         if not no_op and valid_case and score_value is not None and not case_dirs:
             this_family = (((_read_json(disc_dir / "proposals.json") or {}).get(
                 _safe_variant_slug(variant_name, "candidate")) or {}).get("target_family")
                 or target_family or "")
-            for earlier in _read_json(disc_dir / "history.json") or []:
+            earlier_records = list(_read_json(disc_dir / "history.json") or [])
+            if prediction_sha:
+                in_history = {str(h.get("case_dir")) for h in earlier_records if isinstance(h, dict)}
+                for rec_path in sorted(disc_dir.glob("cand_*/candidate_record.json")):
+                    rec = _read_json(rec_path) or {}
+                    if isinstance(rec, dict) and str(rec.get("case_dir")) not in in_history:
+                        earlier_records.append(rec)
+            for earlier in earlier_records:
+                if not isinstance(earlier, dict):
+                    continue
                 other = Path(str(earlier.get("case_dir") or ""))
+                if prediction_sha:
+                    if (earlier.get("variant_name") not in (None, "", variant_name,
+                                                            _safe_variant_slug(variant_name, "candidate"))
+                            and str(other) != str(case_path)
+                            and earlier.get("prediction_set_sha256") == prediction_sha):
+                        no_op, same_flow_as = True, str(earlier.get("variant_name"))
+                        duplicate_of = same_flow_as
+                        break
+                    continue
                 if (earlier.get("variant_name") in (None, "", variant_name) or not other.is_dir()
                         or other.resolve() == case_path.resolve()
                         or (this_family and earlier.get("family") == this_family)):
@@ -14088,10 +14353,33 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 flush=True,
             )
         record["run_window"] = _window
-        if same_flow_as:
+        if prediction_sha:
+            record["prediction_set_sha256"] = prediction_sha
+        # Which part of a combined score binds, and whether one seed is the
+        # problem: the scorer's own numbers behind the one value above.
+        if surrogate and isinstance(metric_vector, dict) and metric_vector.get("metrics"):
+            try:
+                _components = _score_components(
+                    metric_vector.get("metrics") or {}, specs, metric_name or str(baseline.get("metric", "")),
+                    (validation["scores"] / candidate_path.name) if validation
+                    else candidate_path / "scorer_output")
+            except Exception as exc:  # noqa: BLE001
+                _components = {}
+                print(f"[oed] {candidate_path.name}: score components unavailable ({exc})", flush=True)
+            if _components:
+                record["score_components"] = _components
+        if duplicate_of:
+            record["duplicate_of"] = duplicate_of
+            record["same_flow_as"] = (
+                f"DUPLICATE of candidate {duplicate_of}: its prediction files are byte-identical "
+                "to that candidate's, so this is the same result, not a new idea. Recorded as "
+                "NO_OP and not counted in the archive.")
+        elif same_flow_as:
             record["same_flow_as"] = (
                 f"Force history identical to candidate {same_flow_as}'s: two different models "
                 "compute the same flow only if neither changes the solution.")
+        if unfinished:
+            record.update(unfinished)
         if unsettled:
             record["unsettled"] = (
                 f"{unsettled} The score is not comparable: run this candidate until it settles "
@@ -14177,6 +14465,10 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "direction": baseline_direction,
                 "baseline_value_on_validation": baseline_value,
                 "metrics": {k: v for k, v in ((metric_vector or {}).get("metrics") or {}).items()},
+                # The components of the score, the one that binds, and each
+                # metric's spread over seeds, as the scorer reported them.
+                **{k: v for k, v in (record.get("score_components") or {}).items()},
+                "duplicate_of": record.get("duplicate_of"),
                 "error": score_error or None,
             })
             # The framework's predictions are large and were only needed for
