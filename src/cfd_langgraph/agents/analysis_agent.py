@@ -905,6 +905,15 @@ class AnalysisAgent:
             f"[Analysis] cross_experiment: generating & running Python script (max {max_retries} attempts) -> {script_path}",
             flush=True,
         )
+        # In a study exposed to code nobody reviewed, or on cases from one
+        # (its inputs count as much as its folder), the script runs in the
+        # sandbox (case_sandbox): the study and its cases readable, only its
+        # own folder writable. A refused launch is said once, not retried.
+        from cfd_langgraph import case_sandbox
+
+        inputs = [Path(str(e[k])) for e in experiments if isinstance(e, dict)
+                  for k in ("sim_dir", "foam_output_dir", "case_dir") if e.get(k)]
+        exposed = case_sandbox.needed(out_dir, proc_dir, *inputs)
         for attempt in range(1, max_retries + 1):
             if verbose:
                 print(f"[Analysis] cross_experiment: attempt {attempt}/{max_retries} (LLM script + execute)", flush=True)
@@ -936,7 +945,11 @@ class AnalysisAgent:
                 install_beside(script_path.parent)
             except Exception:  # noqa: BLE001 -- the script can still try its own loader
                 pass
-            script_path.write_text(script_text, encoding="utf-8")
+            if exposed:
+                # Never written through a link a sandboxed program left.
+                case_sandbox.write_text(case_sandbox.unlinked(script_path), script_text)
+            else:
+                script_path.write_text(script_text, encoding="utf-8")
             last_script = script_text
             if verbose:
                 print(f"[Analysis] cross_experiment: wrote script ({len(script_text)} chars) -> {script_path}", flush=True)
@@ -944,14 +957,21 @@ class AnalysisAgent:
             try:
                 if verbose:
                     print(f"[Analysis] cross_experiment: running {sys.executable} {script_path} (cwd={out_dir})", flush=True)
-                proc = subprocess.run(
+                proc = case_sandbox.run(
                     [sys.executable, str(script_path)],
-                    cwd=str(out_dir),
+                    cwd=Path(out_dir), case=proc_dir, records=False, ro=inputs, see=case_sandbox.repo_ro(),
                     capture_output=True,
                     text=True,
                     timeout=600,
                 )
                 rc = int(proc.returncode)
+                if rc == 126 and str(proc.stderr or "").startswith("[harness] Refused:"):
+                    # The sandbox would not start it: no script the model
+                    # writes next can change that.
+                    print(f"[Analysis] cross_experiment: {proc.stderr}", flush=True)
+                    return {"ok": False, "needs_processing": True, "objectives": objectives,
+                            "rationale": rationale, "script_path": str(script_path), "report_path": None,
+                            "images": [], "attempts": attempt, "error": str(proc.stderr)}
                 if rc != 0:
                     stdout_tail = (proc.stdout or "")[-2000:]
                     stderr_tail = (proc.stderr or "")[-4000:]

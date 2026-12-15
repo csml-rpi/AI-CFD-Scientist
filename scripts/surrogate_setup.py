@@ -341,6 +341,8 @@ def bind_surrogate_comparators(
     did not pass is bound with selftest_ok=False, which compute_metric_vector
     already skips — the caller decides whether that is fatal.
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Binding surrogate comparators", out_dir, baseline_dir)
     from oed_extensions import (  # type: ignore
         _run_comparator_with_optional_baseline_time,
         judge_comparator_output,

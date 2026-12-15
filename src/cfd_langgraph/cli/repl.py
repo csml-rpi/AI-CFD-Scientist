@@ -994,6 +994,11 @@ def cmd_run(args: argparse.Namespace) -> None:
     # The study's real folder, absolute, so a case process in any working
     # folder can record a solver the agent added in its shelf_record.json.
     os.environ["CFD_SCIENTIST_INSIDE_STUDY"] = str(out_dir.resolve())
+    from cfd_langgraph import case_sandbox
+
+    if case_sandbox.recover_at_start(out_dir):
+        raise SystemExit("Stopped: folders an earlier sandboxed run wrote could not be made safe (above). "
+                         "Fix their permissions, then resume the study.")
     if prelude_log is not None:
         os.environ.pop("CFD_TOKEN_LOG_DIR", None)
         _bind_token_log(out_dir)
@@ -1078,6 +1083,12 @@ def _start_session(settings: Settings, out_dir: Path, payload: Any) -> None:
 
 def cmd_resume(args: argparse.Namespace) -> None:
     os.environ["CFD_SCIENTIST_INSIDE_STUDY"] = str(Path(args.out_dir).resolve())
+    from cfd_langgraph import case_sandbox
+
+    # Before the study's records are read again (case_sandbox.recover_at_start).
+    if case_sandbox.recover_at_start(Path(args.out_dir)):
+        raise SystemExit("Stopped: folders an earlier sandboxed run wrote could not be made safe (above). "
+                         "Fix their permissions, then resume the study.")
     _start_session(get_settings(), Path(args.out_dir), None)
 
 

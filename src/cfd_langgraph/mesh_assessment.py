@@ -1181,11 +1181,15 @@ def decide_start(llm: Any, case: Path | str, *, case_description: str, images: L
 
 
 def _set_entry(dict_file: Path, entry: str, value: str, env: Optional[Dict[str, str]]) -> None:
-    """Set one entry with OpenFOAM's own dictionary editor."""
-    import subprocess
+    """Set one entry with OpenFOAM's own dictionary editor; in a study
+    exposed to solver code nobody reviewed, in the sandbox of the case the
+    file belongs to (a dictionary can hold code, #codeStream)."""
+    from cfd_langgraph import case_sandbox
 
-    proc = subprocess.run(["foamDictionary", "-entry", entry, "-set", value, str(dict_file)],
-                          env=env, capture_output=True, text=True)
+    # Absolute: a sandboxed program runs in the case folder, not in this one.
+    dict_file = Path(os.path.abspath(dict_file))
+    proc = case_sandbox.run(["foamDictionary", "-entry", entry, "-set", value, str(dict_file)], cwd=None,
+                            case=case_sandbox.case_of(dict_file), env=env, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"foamDictionary could not set {entry} in {dict_file}: "
                            f"{(proc.stderr or proc.stdout)[-500:]}")
@@ -1194,15 +1198,19 @@ def _set_entry(dict_file: Path, entry: str, value: str, env: Optional[Dict[str, 
 def set_averaging_start(control_dict: Path, start: float, env: Optional[Dict[str, str]]) -> List[str]:
     """Set timeStart of every fieldAverage function object in a controlDict,
     so averages cover the decided window of the run. Returns their names."""
-    import subprocess
+    from cfd_langgraph import case_sandbox
+
+    # Absolute: a sandboxed program runs in the case folder, not in this one.
+    control_dict = Path(os.path.abspath(control_dict))
+    owner = case_sandbox.case_of(control_dict)
 
     def value(entry: str) -> str:
-        proc = subprocess.run(["foamDictionary", "-entry", entry, "-value", str(control_dict)],
-                              env=env, capture_output=True, text=True)
+        proc = case_sandbox.run(["foamDictionary", "-entry", entry, "-value", str(control_dict)], cwd=None,
+                                case=owner, env=env, capture_output=True, text=True)
         return proc.stdout.strip() if proc.returncode == 0 else ""
 
-    proc = subprocess.run(["foamDictionary", "-entry", "functions", "-keywords", str(control_dict)],
-                          env=env, capture_output=True, text=True)
+    proc = case_sandbox.run(["foamDictionary", "-entry", "functions", "-keywords", str(control_dict)],
+                            cwd=None, case=owner, env=env, capture_output=True, text=True)
     names = [n.strip() for n in proc.stdout.splitlines() if n.strip()] if proc.returncode == 0 else []
     averaged = [n for n in names if value(f"functions/{n}/type") == "fieldAverage"]
     for n in averaged:

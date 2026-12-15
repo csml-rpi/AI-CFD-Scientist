@@ -548,6 +548,8 @@ def _values_agree(setup_val: Any, verifier_val: Any, rel_tol: float = _AGREE_REL
 
 def _run_comparator(comparator_path: Path, case_dir: Path, reference_path: Optional[Path],
                     timeout_s: int = 90) -> Tuple[str, str, int]:
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running a metric comparator", comparator_path, case_dir)
     cmd = [sys.executable, str(comparator_path), "--case", str(case_dir)]
     if reference_path is not None:
         cmd += ["--reference", str(reference_path)]

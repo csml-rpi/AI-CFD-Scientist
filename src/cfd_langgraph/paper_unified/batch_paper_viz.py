@@ -5,13 +5,14 @@ One PyVista script generates all paper PNGs; per-image VLM QA; targeted script r
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -206,11 +207,32 @@ def _programmatic_image_checks(image_path: Path) -> Tuple[bool, str]:
     return True, ""
 
 
-def _run_script(script_path: Path, cwd: Path) -> Tuple[int, str, str]:
+def _config_inputs(config_path: Path) -> List[Path]:
+    """The files a figure script reads: its cases config and every absolute
+    path the config gives for a case."""
+    found = [Path(config_path)]
     try:
-        proc = subprocess.run(
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return found
+    for case in config.get("cases") or [] if isinstance(config, dict) else []:
+        if isinstance(case, dict):
+            found += [Path(v) for v in case.values() if isinstance(v, str) and os.path.isabs(v)]
+    return found
+
+
+def _run_script(script_path: Path, cwd: Path, inputs: Sequence[Path] = ()) -> Tuple[int, str, str]:
+    """Run the paper's figure script from ``cwd``; in a study exposed to
+    solver code nobody reviewed, or when one of its ``inputs`` (the cases it
+    plots) comes from one, in the sandbox (case_sandbox) with only its own
+    folder writable and the study, its inputs and the repository readable."""
+    from cfd_langgraph import case_sandbox
+
+    try:
+        proc = case_sandbox.run(
             [sys.executable, str(script_path)],
-            cwd=str(cwd),
+            cwd=Path(cwd), case=Path(script_path).parent, records=False, ro=list(inputs),
+            see=case_sandbox.repo_ro(),
             capture_output=True,
             text=True,
             timeout=900,
@@ -305,7 +327,7 @@ def run_batch_paper_viz_loop(
             except OSError:
                 pass
 
-        rc, out, err = _run_script(script_path, cwd=repo_root)
+        rc, out, err = _run_script(script_path, cwd=repo_root, inputs=_config_inputs(config_path))
         log_tail = (out + "\n" + err)[-6000:]
         pngs = sorted(paper_figs_dir.glob("*.png"))
         if rc != 0 or not pngs:
@@ -410,7 +432,13 @@ def run_batch_paper_viz_loop(
             install_beside(script_path.parent)
         except Exception:  # noqa: BLE001 -- the script can still try its own loader
             pass
-        script_path.write_text(script_text, encoding="utf-8")
+        from cfd_langgraph import case_sandbox
+
+        if case_sandbox.needed(script_path.parent):
+            # Never written through a link a sandboxed program left.
+            case_sandbox.write_text(case_sandbox.unlinked(script_path), script_text)
+        else:
+            script_path.write_text(script_text, encoding="utf-8")
         last_script = script_text
         passed, pngs, pending_qa_block, run_log_tail = _run_and_check(attempt)
         if passed:

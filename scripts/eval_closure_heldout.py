@@ -119,6 +119,9 @@ def evaluation_points(case_name: str, data_root: Path):
 
 
 def main() -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from cfd_langgraph.case_sandbox import require_contained_argv
+    require_contained_argv("The held-out closure evaluation")
     import numpy as np
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -172,6 +175,18 @@ def main() -> int:
         source = args.data / relative
         if not (source / "system" / "controlDict").is_file():
             skipped[name] = f"case not found at {source}"
+            print(f"  SKIP {name}: {skipped[name]}")
+            continue
+        # The case itself, not only the dataset folder named on the command
+        # line: one from a study exposed to solver code nobody reviewed
+        # (nested in a clean folder) is never solved here, on the host.
+        from cfd_langgraph.case_sandbox import tainted
+        try:
+            why = tainted(source)
+        except OSError as exc:
+            why = f"it cannot be read through ({exc})"
+        if why:
+            skipped[name] = f"refused: it comes from a study exposed to solver code nobody reviewed ({why})"
             print(f"  SKIP {name}: {skipped[name]}")
             continue
 
