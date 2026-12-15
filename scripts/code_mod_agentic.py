@@ -860,6 +860,12 @@ class Sandbox:
             run_is_under_tmp = False
         if not run_is_under_tmp:
             sandbox_cmd += ["--tmpfs", "/tmp"]
+        # Credentials stay out of the build shell: with the NERSC key a script
+        # could reach Perlmutter around the hpc_* tools and their limits.
+        for cred in (".superfacility", ".superfacility_old", ".ssh", ".aws"):
+            cred_dir = Path.home() / cred
+            if cred_dir.is_dir():
+                sandbox_cmd += ["--tmpfs", str(cred_dir.resolve())]
         sandbox_cmd += [
             "--bind", str(self.run_dir), str(self.run_dir),
             "--proc", "/proc",

@@ -38,9 +38,19 @@ from cfd_langgraph import file_ledger, foam_native
 from cfd_langgraph.foam_native.openfoam_env import resolve_openfoam_env  # noqa: F401
 from cfd_langgraph.solver_shelf import run_env as case_env
 
+from cfd_langgraph.credentials import CREDENTIAL_DIR_NAMES as _CRED_NAMES
+from cfd_langgraph.credentials import hide_credentials, masks as _credential_bwrap_masks
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 # Credential folders the agents' file tools never read (see _read_refusal).
-_CREDENTIAL_DIRS = tuple((Path.home() / d).resolve() for d in (".superfacility", ".ssh", ".aws"))
+_CREDENTIAL_DIRS = tuple((Path.home() / d).resolve() for d in _CRED_NAMES)
+
+
+def _credential_masks() -> List[str]:
+    """bwrap arguments covering each credential folder with an empty one, so a
+    model's script cannot read the NERSC key and reach Perlmutter around the
+    hpc_* tools and their limits."""
+    return _credential_bwrap_masks()
 
 # scripts/ isn't a proper package under src/cfd_langgraph — bootstrap it onto
 # sys.path the same way open_ended_discovery.py/oed_extensions.py already
@@ -127,6 +137,11 @@ def _is_protected_artifact(path: Path, rel_parts: tuple = ()) -> bool:
         if name.endswith(suffix) and name[: -len(suffix)] in _PROTECTED_ARTIFACT_NAMES:
             return True
     lowered_parts = {part.lower() for part in rel_parts}
+    # The Perlmutter job ledger holds what the study has spent against its
+    # node-hour cap and where each job's folder is; a script that rewrote it
+    # could lift the cap or point a job at another folder.
+    if [part.lower() for part in rel_parts[-2:]] == ["hpc", "jobs.json"]:
+        return True
     # The study's file ledger (file_ledger) is the framework's record of who
     # wrote what; no model script may rewrite it.
     return "checkpoints" in lowered_parts or "state" in lowered_parts or file_ledger.LEDGER_DIR in lowered_parts
@@ -2694,10 +2709,11 @@ def _run_one_evaluation_case(replica: Path, application: str, env: Dict[str, str
             proc = subprocess.run(
                 # ulimit, not preexec_fn: these run from a thread pool, where
                 # preexec_fn can deadlock. SIGXCPU at the soft limit, SIGKILL a
-                # minute later; no core file.
-                ["bash", "-lc",
+                # minute later; no core file. A candidate's compiled model runs
+                # inside the solver, so the credential folders are hidden.
+                hide_credentials(["bash", "-lc",
                  f'ulimit -c 0; ulimit -S -t {limit} && ulimit -H -t {limit + 60} && '
-                 f'cd "{replica}" && exec {application}'],
+                 f'cd "{replica}" && exec {application}']),
                 capture_output=True, text=True, timeout=wall, env=env,
             )
         except subprocess.TimeoutExpired as exc:
@@ -5915,8 +5931,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         Only when the user's brief itself says not to check mesh independence:
         put that sentence of the brief, copied exactly, in
-        ``mesh_as_given_quote``. The starter case is then solved once on its own
-        mesh and that mesh is used for every case of the group, with no
+        ``mesh_as_given_quote``. The starter case's mesh is then checked with
+        checkMesh, not solved, and used for every case of the group, with no
         refinement; the study must report that mesh independence was not
         checked. A quote that is not in the brief is refused.
 
@@ -6613,12 +6629,24 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 f"quantities matter):\n{requirement_text}"
             )
 
+        # A mesh the user's brief fixes leaves no refinement question for a
+        # solve to answer, so its baseline is only checked with checkMesh. The
+        # study's own runs solve it, wherever the study runs them: solving it
+        # here ran a 5.3-million-cell case that only a cluster can run on this
+        # machine, and the gate refused every case (pitching_wing_rans_vs_iddes_20261214).
+        mesh_only = mesh_as_given and starter_seed is not None and not condition
+
         def _solved_earlier(case_dir: Path, parent: Optional[Path] = None) -> Optional[dict]:
             """A level a previous call of this gate already solved, reusable as
             is: a re-call continues the chain instead of re-solving it."""
             result = _read_json(case_dir / "run_result.json") or {}
             if not _run_succeeded(result):
                 return None
+            if bool(result.get("mesh_only")) != (mesh_only and parent is None):
+                return None
+            if result.get("mesh_only"):
+                print(f"[mesh-gate] reusing {case_dir.name}, mesh checked by an earlier call", flush=True)
+                return result
             # Only a transient level needs its statistics and time averages to be
             # compared. Requiring monitored histories of every level meant a
             # steady case without any was never reused: each call wrote and
@@ -6668,6 +6696,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # varies only the mesh from here.
                 base_case_seed_dir=starter_seed,
                 seed_only=starter_seed is not None and not condition,
+                mesh_only=mesh_only,
             ),
         )
 
@@ -6740,6 +6769,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "which this gate cannot refine."
                 if shipped_mesh else
                 f"The user's brief asks for the mesh to be used as given: \"{mesh_as_given_quote.strip()}\""
+                + (" The mesh passed checkMesh (log.checkMesh in the baseline folder); the gate did not "
+                   "solve the case, so this group's first run is also the first solve of it."
+                   if (baseline_result or {}).get("mesh_only") else "")
             )
             spec = {
                 "physics_group": physics_group,
@@ -6749,6 +6781,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "converged": True,
                 "mesh_prescribed": True,
                 **({"mesh_as_given_by_user": True} if mesh_as_given and not shipped_mesh else {}),
+                **({"baseline_solved": False, "mesh_checked_only": True}
+                   if (baseline_result or {}).get("mesh_only") else {}),
                 "levels": [str(baseline_dir)],
                 "metrics_used": [str(m["name"]) for m in metric_specs if m.get("name")],
                 "seed_fingerprint": seed_print,
@@ -8152,6 +8186,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                "--ro-bind", "/", "/", "--tmpfs", "/tmp",
                "--bind", str(out_dir), str(out_dir),
                *[arg for p in protected for arg in ("--ro-bind", str(p), str(p))],
+               *_credential_masks(),
                "--proc", "/proc", "--dev", "/dev",
                "--chdir", str(out_dir), sys.executable, str(script_path), *argv]
         skip = tuple(file_ledger.running_under(out_dir))
@@ -8231,6 +8266,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                "--ro-bind", "/", "/", "--tmpfs", "/tmp",
                "--bind", str(out_dir), str(out_dir),
                *[arg for p in protected for arg in ("--ro-bind", str(p), str(p))],
+               *_credential_masks(),
                "--proc", "/proc", "--dev", "/dev",
                "--chdir", str(out_dir), sys.executable, "-m", "cfd_langgraph.nn_coupling", *argv]
         returncode, out, err, timed_out = foam_native.loop.run_script(cmd, out_dir, env, timeout_s)
@@ -13988,10 +14024,14 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         time_limit: the job's wall-clock limit (HH:MM:SS). The study is charged
           up to nodes x time_limit, so ask for what the run needs plus margin.
         ntasks: MPI ranks (default every core of the nodes asked for).
-        commands: bash lines run inside the case folder on the compute node.
-          Default: ./Allrun when the case has one, else its controlDict
-          application, decomposed into ntasks and run with srun when ntasks > 1.
-          Parallel runs use `srun -n <ntasks> <solver> -parallel`.
+        commands: lines run inside the case folder on the compute node, one
+          OpenFOAM program per line, optionally behind the MPI launcher and
+          sent to a log file (`srun --mpi=pmix -n 480 pimpleFoam -parallel >
+          log.pimpleFoam 2>&1`, `foamDictionary system/controlDict -entry
+          endTime -set 0.4`). No shell commands, absolute paths, .., ~ or $.
+          Default: the Allrun's lines when the case has one (checked the same
+          way), else its controlDict application, decomposed into ntasks and
+          run in parallel when ntasks > 1.
         label: a short name for the job.
         decomposed: true to send the case's processor* folders too (split here
           into exactly ntasks parts), so the job skips a long serial decomposePar.
