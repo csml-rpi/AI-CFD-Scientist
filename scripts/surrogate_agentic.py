@@ -45,7 +45,7 @@ from code_mod_agentic import run_agent_loop  # noqa: E402
 # named explicitly so it is not attempted.
 _LIBRARY_PROBE_LIST = (
     "numpy", "pandas", "scipy", "sklearn", "torch", "tensorflow", "keras",
-    "jax", "xgboost", "lightgbm", "catboost", "statsmodels", "matplotlib",
+    "jax", "xgboost", "lightgbm", "catboost", "statsmodels", "pysindy", "matplotlib",
     "pyarrow", "optuna", "joblib", "numba", "h5py", "seaborn", "tqdm",
     "polars", "skorch", "gpytorch", "torch_geometric", "pyg_lib",
     "torch_scatter", "torch_sparse", "torch_cluster",

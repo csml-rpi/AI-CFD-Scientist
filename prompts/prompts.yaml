@@ -17,7 +17,7 @@ IdeationAgent:
       is a complete, non-overlapping experiment set on its own. Deciding HOW the
       quantities are determined - reasoned out analytically, swept over
       coefficients, fitted offline to stored high-fidelity data by regression or
-      symbolic regression or a small network, or fitted by optimising the
+      sparse or symbolic regression or a small network, or fitted by optimising the
       objective through the solver - is part of the idea, not a detail. Choose
       whichever the available data and the retrieved literature actually support;
       do not default to enumerating hand-chosen values when the study has data to
@@ -1277,6 +1277,14 @@ ComparatorVerifier:
 
     BASELINE CASE DIR: {baseline_case_dir}
     REFERENCE FILE: {reference_path}
+
+    SCOPE: the comparator scores ONE case, the one passed as --case (here
+    the baseline case dir above). When a study has several evaluation
+    cases, the framework runs the comparator once per case and averages
+    the per-case values itself. So if the description or hint speaks of a
+    mean, sum or check over many cases, that step is the framework's, not
+    the comparator's: judge the comparator's value against the metric on
+    this one case, and do not ask it to score other cases.
 
     COMPARATOR SOURCE:
     ```python

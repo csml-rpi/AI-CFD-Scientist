@@ -13,6 +13,8 @@ Settings, all from the environment:
   CFD_HPC_MAX_NODE_HOURS most node-hours one study may request in total (default 20).
   CFD_HPC_MAX_NODES      most nodes one job may ask for (default 4).
   CFD_HPC_MAX_WALLTIME   longest time limit one job may ask for (default 12:00:00).
+  CFD_HPC_MAX_JOBS       most jobs one study may submit in total (default 30).
+  CFD_HPC_MAX_ACTIVE_JOBS most of its jobs queued or running at once (default 10).
   CFD_HPC_NERSC_KEY      the SF API private key (default: the one .pem file in
                          ~/.superfacility). Read by this module only, never shown.
   CFD_HPC_REMOTE_ROOT    where cases go on Perlmutter (default $SCRATCH/cfd_scientist).
@@ -22,7 +24,23 @@ Settings, all from the environment:
                          OpenMPI 5 that OpenFOAM is built with starts through PMIx).
 
 Every job is kept in <study>/hpc/jobs.json: what was asked, what it was
-charged and where its files are.
+charged and where its files are. No model script may write that file
+(manager/tools.py, _is_protected_artifact).
+
+What a study can do on Perlmutter is only what this module does for it: copy
+a case into a new folder of its own under <remote root>/<study>/, run
+OpenFOAM in it, read a job's state, copy results back, cancel its own jobs.
+- A job runs OpenFOAM programs only. Each line of `commands` (or of the case's
+  Allrun) is one OpenFOAM application from ALLOWED_APPS, optionally behind the
+  MPI launcher and with its output sent to a log file. Its arguments may not
+  name an absolute path, a parent folder (..), a home folder (~) or an
+  environment variable ($), and every argument is passed quoted, so no shell
+  syntax reaches bash. No rm, cp, cd, python or shell script runs.
+- The uploaded case may not hold a symbolic link (it would lead out of the
+  case folder), a compiled library, or OpenFOAM's ways to run code from a
+  dictionary (codeStream, #calc, coded types, systemCall).
+- status, fetch, rerun and cancel act only on jobs in this study's ledger,
+  and only inside the folder that job was given.
 """
 from __future__ import annotations
 
@@ -54,6 +72,161 @@ FETCH = {
     "all": ". --exclude=./processor*",
 }
 
+# The programs a job may run: OpenFOAM-10's applications (the version built on
+# Perlmutter), each of which reads and writes inside its case folder.
+ALLOWED_APPS = frozenset("""
+adiabaticFlameT adjointShapeOptimisationFoam ansysToFoam applyBoundaryLayer attachMesh autoPatch
+autoRefineMesh blockMesh boundaryFoam boxTurb buoyantFoam buoyantReactingFoam cavitatingFoam
+changeDictionary checkMesh chemFoam chtMultiRegionFoam collapseEdges combinePatchFaces
+compressibleInterFoam compressibleMultiphaseInterFoam createBaffles createNonConformalCouples
+createPatch decomposePar denseParticleFoam dnsFoam driftFluxFoam dsmcFoam dsmcInitialise
+electrostaticFoam extrude2DMesh extrudeMesh extrudeToRegionMesh faceAgglomerate flattenMesh
+foamDictionary foamFormatConvert foamListTimes foamToVTK icoFoam insideCells interFoam
+interMixingFoam laplacianFoam magneticFoam mapFields mapFieldsPar mergeBaffles mergeMeshes mhdFoam
+mirrorMesh moveMesh multiphaseEulerFoam multiphaseInterFoam orientFaceZone particleFoam
+patchSummary pimpleFoam pisoFoam polyDualMesh porousSimpleFoam postProcess potentialFoam
+potentialFreeSurfaceFoam reactingFoam reconstructPar reconstructParMesh redistributePar
+refineHexMesh refinementLevel refineMesh refineWallLayer removeFaces renumberMesh rhoCentralFoam
+rhoParticleFoam rhoPimpleFoam rhoPorousSimpleFoam rhoSimpleFoam rotateMesh scalarTransportFoam
+selectCells setAtmBoundaryLayer setFields setsToZones setWaves shallowWaterFoam simpleFoam
+singleCellMesh snappyHexMesh solidDisplacementFoam solidEquilibriumDisplacementFoam splitBaffles
+splitCells splitMesh splitMeshRegions SRFPimpleFoam SRFSimpleFoam stitchMesh subsetMesh
+surfaceFeatures temporalInterpolate thermoFoam topoSet transformPoints twoLiquidMixingFoam
+viewFactorsGen XiFoam zipUpMesh
+""".split()) | frozenset(os.environ.get("CFD_HPC_EXTRA_APPS", "").split())
+
+# OpenFOAM's ways to compile and run code named in a dictionary, or to run a
+# shell command from a function object. None is needed to run a case.
+FORBIDDEN_WORDS = ("codeStream", "#calc", "coded", "codeInclude", "codeOptions", "codeLibs",
+                   "dynamicCode", "systemCall")
+BINARY_SUFFIXES = (".so", ".a", ".o", ".dylib")
+# Lines of a stock OpenFOAM Allrun that only set it up; skipped, not run.
+_ALLRUN_PREAMBLE = frozenset({'cd ${0%/*} || exit 1', 'cd "${0%/*}" || exit 1',
+                              'cd ${0%/*} || exit 1    # Run from this directory'})
+
+
+def _forbidden_word(text: str) -> str:
+    return next((w for w in FORBIDDEN_WORDS if w in text), "")
+
+
+def _bad_argument(token: str) -> str:
+    """Why an argument of a job command may lead outside its case folder ('' if not)."""
+    if token and all(c in ";&|<>()" for c in token):
+        return "shell syntax (one OpenFOAM program per line, nothing chained)"
+    if token.startswith("/"):
+        return "an absolute path"
+    if token.startswith("~"):
+        return "a home folder"
+    if "$" in token:
+        return "an environment variable"
+    if ".." in token.replace("\\", "/").split("/"):
+        return "a parent folder (..)"
+    word = _forbidden_word(token)
+    if word:
+        return f"'{word}'"
+    return ""
+
+
+def _plain_file_name(name: str) -> bool:
+    return bool(name) and not name.startswith(".") and all(c.isalnum() or c in "._-" for c in name)
+
+
+def check_commands(text: str, mpi_launch: str) -> Tuple[str, str]:
+    """The job's command lines, each checked and re-quoted; (script, '') or ('', why).
+
+    A line is: [launcher [-n N] [-N N]] <OpenFOAM application> [arguments]
+    [> log.name [2>&1]]. Blank lines and comments are dropped."""
+    launch = shlex.split(mpi_launch)
+    out: List[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line in _ALLRUN_PREAMBLE:
+            continue
+        try:
+            tokens = shlex.split(line)
+        except ValueError as exc:
+            return "", f"line {line!r}: {exc}"
+        tail: List[str] = []
+        if tokens and tokens[-1] == "2>&1":
+            tail = ["2>&1"]
+            tokens = tokens[:-1]
+        if len(tokens) >= 2 and tokens[-2] in (">", ">>"):
+            if not _plain_file_name(tokens[-1]):
+                return "", f"line {line!r}: output may only go to a file in the case folder, like log.pimpleFoam"
+            tail = [tokens[-2], shlex.quote(tokens[-1])] + tail
+            tokens = tokens[:-2]
+        elif tail:
+            return "", f"line {line!r}: 2>&1 needs a log file before it (> log.name 2>&1)"
+        head: List[str] = []
+        if launch and tokens[:len(launch)] == launch:
+            head = list(launch)
+            tokens = tokens[len(launch):]
+            while tokens and tokens[0] in ("-n", "--ntasks", "-N", "--nodes"):
+                if len(tokens) < 2 or not tokens[1].isdigit():
+                    return "", f"line {line!r}: {tokens[0]} needs a whole number"
+                head += tokens[:2]
+                tokens = tokens[2:]
+        if not tokens:
+            return "", f"line {line!r}: no program to run"
+        if tokens[0] not in ALLOWED_APPS:
+            return "", (f"line {line!r}: {tokens[0]!r} is not an OpenFOAM application this job may run. A "
+                        "Perlmutter job runs OpenFOAM programs only, one per line, e.g. "
+                        f"'{mpi_launch} -n 480 pimpleFoam -parallel > log.pimpleFoam 2>&1' or "
+                        "'foamDictionary system/controlDict -entry endTime -set 0.4'; edit files here "
+                        "before submitting instead")
+        for token in tokens[1:]:
+            why = _bad_argument(token)
+            if why:
+                return "", f"line {line!r}: argument {token!r} names {why}; a job stays inside its case folder"
+        out.append(" ".join([*(shlex.quote(t) for t in head), *(shlex.quote(t) for t in tokens), *tail]))
+    if not out:
+        return "", "no command to run"
+    return "\n".join(out), ""
+
+
+def check_case_files(case_dir: Path, decomposed: bool) -> str:
+    """Why the case may not be uploaded ('' when it may): a symbolic link, a
+    compiled library, or a dictionary that runs code."""
+    case_dir = Path(case_dir)
+    for root, dirs, files in os.walk(case_dir):
+        rel_root = Path(root).relative_to(case_dir)
+        if rel_root == Path(".") and not decomposed:
+            dirs[:] = [d for d in dirs if not d.startswith("processor")]
+        for name in list(dirs) + files:
+            path = Path(root) / name
+            rel = path.relative_to(case_dir)
+            if path.is_symlink():
+                return f"{rel} is a symbolic link; copy the file into the case instead"
+            if name in dirs:
+                continue
+            if name.lower().endswith(BINARY_SUFFIXES):
+                return f"{rel} is a compiled library; a Perlmutter case may not carry one"
+            word = _file_has_forbidden_word(path)
+            if word:
+                return (f"{rel} contains '{word}' (code run from a dictionary or a shell call from a "
+                        "function object), which a Perlmutter case may not use; remove it")
+    return ""
+
+
+def _file_has_forbidden_word(path: Path) -> str:
+    import gzip
+    opener = gzip.open if path.name.endswith(".gz") else open
+    longest = max(len(w) for w in FORBIDDEN_WORDS)
+    try:
+        with opener(path, "rb") as fh:
+            carry = b""
+            while True:
+                block = fh.read(4 * 1024 * 1024)
+                if not block:
+                    return ""
+                text = (carry + block).decode("latin-1")
+                word = _forbidden_word(text)
+                if word:
+                    return word
+                carry = (carry + block)[-longest:]
+    except (OSError, EOFError):
+        return ""
+
 
 @dataclass
 class HpcConfig:
@@ -62,6 +235,8 @@ class HpcConfig:
     max_node_hours: float
     max_nodes: int
     max_walltime_s: int
+    max_jobs: int
+    max_active_jobs: int
     key: Optional[Path]
     remote_root: str
     openfoam_setup: str
@@ -73,14 +248,18 @@ class HpcConfig:
         if key:
             key_path: Optional[Path] = Path(key).expanduser()
         else:
-            pems = sorted((Path.home() / ".superfacility").glob("*.pem"))
-            key_path = pems[0] if len(pems) == 1 else None
+            # Iris hands out PEM or JWK (saved as .json); sfapi_client reads both.
+            keydir = Path.home() / ".superfacility"
+            keys = sorted(list(keydir.glob("*.pem")) + list(keydir.glob("*.json")))
+            key_path = keys[0] if len(keys) == 1 else None
         return cls(
             allow_submit=os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") == "1",
             account=os.environ.get("CFD_HPC_ACCOUNT", "").strip(),
             max_node_hours=float(os.environ.get("CFD_HPC_MAX_NODE_HOURS", "20")),
             max_nodes=int(os.environ.get("CFD_HPC_MAX_NODES", "4")),
             max_walltime_s=parse_walltime(os.environ.get("CFD_HPC_MAX_WALLTIME", "12:00:00")),
+            max_jobs=int(os.environ.get("CFD_HPC_MAX_JOBS", "30")),
+            max_active_jobs=int(os.environ.get("CFD_HPC_MAX_ACTIVE_JOBS", "10")),
             key=key_path,
             remote_root=os.environ.get("CFD_HPC_REMOTE_ROOT", "").strip(),
             openfoam_setup=os.environ.get("CFD_HPC_OPENFOAM_SETUP", "").strip(),
@@ -168,7 +347,7 @@ def connect(cfg: HpcConfig) -> Iterator[Any]:
 
     if cfg.key is None or not cfg.key.is_file():
         raise RuntimeError(
-            "No NERSC Superfacility API key: set CFD_HPC_NERSC_KEY, or keep exactly one .pem "
+            "No NERSC Superfacility API key: set CFD_HPC_NERSC_KEY, or keep exactly one .pem or .json "
             "file in ~/.superfacility")
     # A bare Client() does not load the key file; it has to be passed.
     with Client(key=cfg.key) as client:
@@ -252,10 +431,17 @@ def download_file(pm: Any, remote_file: str) -> bytes:
 # ---------------------------------------------------------------- the job
 
 def default_commands(case_dir: Path, ntasks: int, mpi_launch: str) -> str:
-    """Allrun when the case has one; otherwise its controlDict application,
-    decomposed and run in parallel when it has more than one task."""
-    if (Path(case_dir) / "Allrun").is_file():
-        return "chmod +x Allrun && ./Allrun"
+    """The Allrun's lines when the case has one (each checked as
+    check_commands does; the file itself is never executed); otherwise its
+    controlDict application, decomposed and run in parallel when it has more
+    than one task."""
+    allrun = Path(case_dir) / "Allrun"
+    if allrun.is_file():
+        script, why = check_commands(allrun.read_text(errors="replace"), mpi_launch)
+        if why:
+            raise ValueError(f"the case's Allrun cannot run on Perlmutter: {why}. Give the commands "
+                             "instead, one OpenFOAM program per line")
+        return script
     app = ""
     cd = Path(case_dir) / "system" / "controlDict"
     if cd.is_file():
@@ -264,6 +450,8 @@ def default_commands(case_dir: Path, ntasks: int, mpi_launch: str) -> str:
     if not app:
         raise ValueError("the case has neither an Allrun nor an application in system/controlDict; "
                          "give the commands to run")
+    if app not in ALLOWED_APPS:
+        raise ValueError(f"{app} is not an OpenFOAM application a Perlmutter job may run")
     if ntasks <= 1:
         return f"{app} > log.{app} 2>&1"
     return "\n".join([
@@ -356,10 +544,20 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
             f"this job could cost {cost} node-hours; the study has {spent} of its "
             f"{cfg.max_node_hours} committed (CFD_HPC_MAX_NODE_HOURS). Ask for fewer nodes or less "
             "time, or finish with the results you have.")}
-    try:
-        cmds = commands.strip() or default_commands(case_dir, ntasks, cfg.mpi_launch)
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc)}
+    if commands.strip():
+        cmds, why = check_commands(commands, cfg.mpi_launch)
+        if why:
+            return {"ok": False, "error": why}
+    else:
+        try:
+            cmds = default_commands(case_dir, ntasks, cfg.mpi_launch)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    submitted = [j for j in jobs if j.get("job_id") is not None]
+    if len(submitted) >= cfg.max_jobs:
+        return {"ok": False, "error": (
+            f"this study has submitted {len(submitted)} jobs, its maximum (CFD_HPC_MAX_JOBS); "
+            "finish with the results you have")}
     stamp = time.strftime("%Y%m%d_%H%M%S")
     name = _safe_name(label or case_dir.name)
     record: Dict[str, Any] = {
@@ -389,18 +587,30 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         record["rerun_of"] = str(rerun_of)
     if after:
         record["after"] = str(after)
+    if not earlier:
+        why = check_case_files(case_dir, decomposed)
+        if why:
+            return {"ok": False, "error": why}
     data = b"" if earlier else pack_case(case_dir, decomposed=decomposed)
     with connect(cfg) as (client, pm):
         projects = {p.repo_name for p in client.user().projects()}
         if cfg.account not in projects:
             return {"ok": False, "error": f"account {cfg.account} is not one of this user's projects {sorted(projects)}"}
+        active = _refresh_states(pm, out_dir, jobs)
+        if len(active) >= cfg.max_active_jobs:
+            return {"ok": False, "error": (
+                f"this study has {len(active)} jobs queued or running ({', '.join(active)}), its maximum "
+                "at once (CFD_HPC_MAX_ACTIVE_JOBS); wait for one to finish (hpc_wait_for_job)")}
+        study_root = f"{_remote_root(pm, cfg)}/{_safe_name(Path(out_dir).name)}"
         if earlier:
             remote = earlier["remote_dir"]
+            if not _inside(remote, study_root):
+                return {"ok": False, "error": f"job {rerun_of}'s folder {remote} is not inside this study's {study_root}"}
             code, out = run_remote(pm, f"test -f {shlex.quote(remote)}/system/controlDict")
             if code != 0:
                 return {"ok": False, "error": f"the copy of job {rerun_of} is gone from Perlmutter ({remote})"}
         else:
-            remote = f"{_remote_root(pm, cfg)}/{_safe_name(Path(out_dir).name)}/{name}_{stamp}"
+            remote = f"{study_root}/{name}_{stamp}"
             code, out = run_remote(pm, f"mkdir -p {shlex.quote(remote)}")
             if code != 0:
                 return {"ok": False, "error": f"could not create {remote}: {out[-500:]}"}
@@ -412,12 +622,62 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
                             name=name, remote_case=remote, commands=cmds, openfoam_setup=cfg.openfoam_setup,
                             after=after)
         job = pm.submit_job(script)
-        record.update(job_id=str(job.jobid), remote_dir=remote, state="PENDING", script=script,
+        record.update(job_id=str(job.jobid), remote_dir=remote, study_root=study_root, state="PENDING", script=script,
                       uploaded_mb=round(len(data) / 1e6, 1))
     jobs.append(record)
     _save_jobs(out_dir, jobs)
     return {"ok": True, "job_id": record["job_id"], "remote_dir": remote, "requested_node_hours": cost,
             "study_node_hours_committed": round(spent + cost, 3), "study_node_hours_max": cfg.max_node_hours}
+
+
+def _inside(remote: str, root: str) -> bool:
+    """Whether ``remote`` is a folder strictly inside ``root`` (no .. step)."""
+    if not remote or not root or ".." in remote.split("/"):
+        return False
+    return remote.startswith(root.rstrip("/") + "/") and len(remote) > len(root.rstrip("/")) + 1
+
+
+def _job_folder(rec: Dict[str, Any]) -> str:
+    """The job's own folder, or '' when the ledger's record of it is not one
+    this module would have made."""
+    remote = str(rec.get("remote_dir") or "")
+    root = str(rec.get("study_root") or "")
+    if not root:  # a job from before study_root was recorded: its parent folder
+        root = remote.rsplit("/", 1)[0] if "/" in remote else ""
+    return remote if _inside(remote, root) else ""
+
+
+def _refresh_states(pm: Any, out_dir: Path, jobs: List[Dict[str, Any]]) -> List[str]:
+    """Update the ledger's state of every job not yet ended, in one sacct
+    call; the ids of those still queued or running."""
+    open_ids = [str(j["job_id"]) for j in jobs
+                if j.get("job_id") is not None and j.get("state") not in TERMINAL]
+    if not open_ids:
+        return []
+    code, out = run_remote(pm, f"sacct -j {','.join(str(int(i)) for i in open_ids)} -X -n -P "
+                               "--format=JobID,State,ElapsedRaw,NNodes")
+    seen: Dict[str, Tuple[str, str, str]] = {}
+    for line in out.splitlines():
+        f = line.split("|")
+        if len(f) >= 4 and f[0] in open_ids:
+            seen[f[0]] = (f[1].split()[0] if f[1] else "", f[2], f[3])
+    active: List[str] = []
+    for j in jobs:
+        jid = str(j.get("job_id"))
+        if jid not in seen:
+            if jid in open_ids:
+                active.append(jid)  # no record yet: count it as queued
+            continue
+        state, elapsed, nnodes = seen[jid]
+        j["state"] = state or j.get("state")
+        if state in TERMINAL and elapsed.isdigit():
+            share = (float(j["ntasks"]) / CORES_PER_NODE if j.get("qos") == "shared"
+                     else float(nnodes or j.get("nodes") or 1))
+            j["used_node_hours"] = round(share * int(elapsed) / 3600.0, 3)
+        else:
+            active.append(jid)
+    _save_jobs(out_dir, jobs)
+    return active
 
 
 def _sacct(pm: Any, job_id: str) -> Dict[str, str]:
@@ -437,11 +697,14 @@ def job_status(out_dir: Path, job_id: str, tail_lines: int = 30) -> Dict[str, An
     if rec is None:
         return {"ok": False, "error": f"job {job_id} is not one this study submitted"}
     cfg = HpcConfig.from_env()
+    folder = _job_folder(rec)
+    if not folder:
+        return {"ok": False, "error": f"job {job_id}'s recorded folder is not one this study was given"}
     with connect(cfg) as (client, pm):
         info = _sacct(pm, job_id)
         tail = ""
         if info.get("state") not in (None, "PENDING"):
-            _, tail = run_remote(pm, f"cd {shlex.quote(rec['remote_dir'])} && tail -n {int(tail_lines)} "
+            _, tail = run_remote(pm, f"cd {shlex.quote(folder)} && tail -n {int(tail_lines)} "
                                      f"slurm-{int(job_id)}.out; echo; cat hpc_exit.txt 2>/dev/null "
                                      "| sed 's/^/run exit code: /'")
     if not info:
@@ -478,7 +741,9 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
     if rec is None:
         return {"ok": False, "error": f"job {job_id} is not one this study submitted"}
     cfg = HpcConfig.from_env()
-    remote = rec["remote_dir"]
+    remote = _job_folder(rec)
+    if not remote:
+        return {"ok": False, "error": f"job {job_id}'s recorded folder is not one this study was given"}
     sel = FETCH[what]
     if "@LATEST@" in sel:
         latest = ("$(ls -d [0-9]* 2>/dev/null | sort -g | tail -1)")

@@ -173,6 +173,148 @@ def test_verdict() -> None:
                  {"quantity": "w", "reference": 1.0, "rel_tol": 1.0}])
     assert [e["passed"] for e in got] == [True, False, False, False]
     assert got[2]["why"] == got[3]["why"] == "not measured"
+    inf = float("inf")
+    got = judge({"a": inf, "b": 5.0, "c": 1.0, "d": True, "e": "1.0", "f": 1.0},
+                [{"quantity": "a", "reference": inf, "rel_tol": 0.1},      # inf against inf
+                 {"quantity": "b", "reference": 1.0, "abs_tol": inf},      # any value within inf
+                 {"quantity": "c", "reference": 1.0, "rel_tol": float("nan")},
+                 {"quantity": "d", "reference": 1.0, "abs_tol": 0.1},      # a bool is not a number
+                 {"quantity": "e", "reference": 1.0, "abs_tol": 0.1},      # nor is text
+                 {"quantity": "f", "reference": 1.0, "rel_tol": -1.0},
+                 {"quantity": "f", "rel_tol": 0.1},                        # no reference
+                 {"quantity": "f", "reference": True, "abs_tol": 0.0},     # a bool reference
+                 {"quantity": "f", "reference": "1.0", "abs_tol": 0.0},    # a text reference
+                 {"quantity": "b", "reference": 1.0, "abs_tol": True},     # a bool tolerance
+                 {"quantity": "b", "reference": 1.0, "rel_tol": "9"},      # a text tolerance
+                 {"quantity": "f", "reference": 1.0},                      # no tolerance
+                 {"quantity": "f", "reference": 1.0, "abs_tol": None, "rel_tol": 0.1}])
+    assert [e["passed"] for e in got] == [False] * 13, got
+    import numpy as np
+    got = judge({"g": np.float32(1.0), "h": np.int64(2)},
+                [{"quantity": "g", "reference": np.float64(1.0), "abs_tol": 1e-6},
+                 {"quantity": "h", "reference": 2, "rel_tol": 0}])
+    assert [e["passed"] for e in got] == [True, True], got
+    from shelf_validate import expect_line
+    for e in judge({"f": 1.0}, [{"quantity": "f", "rel_tol": 0.1}, {"rel_tol": 0.1}]):
+        assert "None" in expect_line(e) and not e["passed"]   # printed, not a KeyError
+
+
+def test_tutorial_choice() -> None:
+    """The case writer sees the tutorials of the case's own program first
+    (a package holds tutorials of many), hyphenated requirement words match
+    folder names, and a tutorial a passed check ran is shown alone and whole."""
+    import re
+    from cfd_langgraph.foam_native import rag
+
+    build = Path(tempfile.mkdtemp()) / "builds" / "pmf" / "openfoam.org_10"
+
+    def tutorial(rel: str, app: str, files: dict) -> Path:
+        case = build / "src" / "tutorials" / rel
+        for name, text in {"system/controlDict": f"application {app};\n", **files}.items():
+            (case / name).parent.mkdir(parents=True, exist_ok=True)
+            (case / name).write_text(text)
+        return case
+
+    # each rule is needed for the first pick: without the own-program rule
+    # `other` (as many shared words, fewer files) wins; without splitting
+    # hyphenated words every impesFoam tutorial scores 0 and `plain` (fewest
+    # files) wins
+    other = tutorial("scalarFoam-tutorials/porousTransportFluxColumn", "scalarFoam", {})
+    plain = tutorial("impesFoam-tutorials/AAA/injection", "impesFoam", {
+        "system/controlDict": "application impesFoam;\n" + "x 1;\n" * 1800 + "dSmax 1;\n",
+        "system/fvSolution": "solvers {}\n"})
+    bl = tutorial("impesFoam-tutorials/Buckley-Leverett/BrooksAndCorey", "impesFoam",
+                  {"constant/transportProperties": "eps 0.5;\n", "constant/K": "K 1e-11;\n"})
+    vg = tutorial("impesFoam-tutorials/Buckley-Leverett/VanGenuchten", "impesFoam",
+                  {"constant/transportProperties": "eps 0.5;\n", "constant/K": "K 1e-11;\n"})
+    rel = lambda case: case.relative_to(build / "src").as_posix()       # noqa: E731
+    checks: list = []
+    solver = {"name": "pmf", "tutorials": "tutorials", "_build": str(build), "_record": {"checks": checks}}
+    req = "Buckley-Leverett flooding of a porous column; transport; flux; Brooks-Corey permeability"
+    saved = (shelf.solvers_for, ov.get_profile)
+    shelf.solvers_for = lambda *a, **k: [solver]
+    ov.get_profile = lambda *a, **k: {"ok": True}
+
+    def picked(app: str) -> tuple:
+        ref = rag._shelf_tutorials(req, app)["tutorial_reference"]
+        return [Path(p) for p in re.findall(r'similar_case_\d path="([^"]+)"', ref)], ref
+
+    try:
+        assert picked("impesFoam")[0] == [bl, vg], picked("impesFoam")[0]
+        assert picked("scalarFoam")[0][0] == other
+        # none of these is a passed check of an impesFoam tutorial of this
+        # build: another program's, a failed one, a case path elsewhere
+        checks += [{"passed": True, "tutorial": rel(other)},
+                   {"passed": False, "tutorial": rel(plain)},
+                   {"passed": True, "case": str(build.parent / "elsewhere" / rel(plain))}]
+        assert picked("impesFoam")[0] == [bl, vg], picked("impesFoam")[0]
+        # a check run in place (a record from before checks noted their
+        # tutorial) and a check recording its tutorial each make it the one
+        # reference, its long controlDict whole beside a short fvSolution
+        for check in ({"passed": True, "case": str(plain)},
+                      {"passed": True, "tutorial": "./tutorials/../" + rel(plain), "case": "/elsewhere"}):
+            checks.append(check)
+            got, ref = picked("impesFoam")
+            assert got == [plain] and "dSmax 1;" in ref and "solvers {}" in ref, (got, len(ref))
+            checks.pop()
+    finally:
+        shelf.solvers_for, ov.get_profile = saved
+
+
+def test_case_text_budget() -> None:
+    """Reference text keeps short files whole and shares the rest of the
+    budget among the long ones, within the budget."""
+    from cfd_langgraph.foam_native import rag
+
+    case = Path(tempfile.mkdtemp())
+    texts = {"system/controlDict": "a 1;\n" * 2000 + "last 1;\n", "system/fvSolution": "solvers {}\n",
+             "constant/K": "K 1;\n", "0/U": "u 1;\n" * 2000}
+    for name, text in texts.items():
+        (case / name).parent.mkdir(parents=True, exist_ok=True)
+        (case / name).write_text(text)
+    got = rag._case_text(case, 6000)
+    assert len(got) <= 6000 and "solvers {}" in got and "K 1;" in got, len(got)
+    assert got.count("a 1;") > 400 and got.count("u 1;") > 400, (got.count("a 1;"), got.count("u 1;"))
+    assert rag._case_text(case, 100000).count("last 1;") == 1     # all whole when it fits
+    many = Path(tempfile.mkdtemp())                                # shares never overspend the budget
+    for k in range(16):
+        (many / "system").mkdir(exist_ok=True)
+        (many / "system" / f"f{k:02d}").write_text("value 1;\n" * 150)
+    (many / "constant").mkdir()
+    (many / "constant" / "K").write_text("K 1;\n")
+    got = rag._case_text(many, 6000)
+    assert len(got) <= 6000 and "K 1;" in got and got.count("<file ") == 17, (len(got), got.count("<file "))
+    assert "<file " not in rag._case_text(many, 300)               # no room: no half-empty files
+
+
+def test_failed_build_is_not_built() -> None:
+    """A build command that fails is never "built", even when programs from
+    an earlier build still pass the program check."""
+    import shelf_install as si
+
+    names = ("get_profile", "checkout", "build_env", "sandboxed", "verify")
+    saved = {n: getattr(si, n) for n in names}
+    saved_shelf = {n: getattr(shelf, n) for n in ("spec", "build_entry", "build_dir", "write_record")}
+    bdir = Path(tempfile.mkdtemp())
+    si.get_profile = lambda *a, **k: dict(OF10)
+    si.checkout = lambda *a, **k: (bdir / "src").mkdir(exist_ok=True)
+    si.build_env = lambda *a, **k: dict(os.environ)
+    si.verify = lambda *a, **k: {"ok": True, "found": {"applications": ["waveFoam"]}, "problems": []}
+    shelf.spec = lambda name: {"name": name, "_dir": str(bdir)}
+    shelf.build_entry = lambda *a, **k: {"match": "exact", "ref": "abc", "build": "./allMake"}
+    shelf.build_dir = lambda *a, **k: bdir
+    shelf.write_record = lambda name, profile, **fields: fields
+    try:
+        for rc, status in ((3, "failed"), (0, "built")):
+            si.sandboxed = lambda build, src, out, rc=rc: ["sh", "-c", f"exit {rc}"]
+            got = si.install("waveSolver", "", 1, 60)
+            assert got["status"] == status and got["build_rc"] == rc, got
+            assert ("the build command exited 3" in got["problems"]) == (rc == 3), got["problems"]
+    finally:
+        for n, f in saved.items():
+            setattr(si, n, f)
+        for n, f in saved_shelf.items():
+            setattr(shelf, n, f)
 
 
 def _case(root: Path, application: str, *, transient: bool = False, block_mesh: bool = True) -> Path:
@@ -318,7 +460,8 @@ def test_cases_on_a_solvers_own_openfoam() -> None:
 
 def main() -> int:
     tests = [test_build_entry, test_only_validated_builds_reach_a_study, test_which_solvers_a_case_calls_for,
-             test_ported_tutorial_is_the_reference, test_verdict, test_cases_on_a_solvers_own_openfoam]
+             test_ported_tutorial_is_the_reference, test_verdict, test_tutorial_choice,
+             test_case_text_budget, test_failed_build_is_not_built, test_cases_on_a_solvers_own_openfoam]
     with tempfile.TemporaryDirectory() as tmp:
         _setup(Path(tmp))
         failed = 0
