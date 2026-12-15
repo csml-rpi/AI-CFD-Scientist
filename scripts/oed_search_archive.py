@@ -100,7 +100,8 @@ STRATEGY_GUIDANCE: Dict[str, str] = {
     ),
     "offline_fit": (
         "fit the correction to the stored high-fidelity fields BEFORE it meets the "
-        "solver -- regression, symbolic regression, or a small network mapping local "
+        "solver -- regression, sparse regression (SINDy, e.g. pysindy), symbolic "
+        "regression, or a small network mapping local "
         "invariants to the correction -- then compile the fitted form and evaluate. "
         "The plan must name which stored fields are the target and what is fitted"
     ),
@@ -115,7 +116,7 @@ _STRATEGY_HINTS: Dict[str, Tuple[str, ...]] = {
     ),
     "offline_fit": (
         "offline", "regress", "regression", "a-priori", "a priori", "frozen",
-        "field inversion", "symbolic regression", "neural", "random forest",
+        "field inversion", "symbolic regression", "sindy", "pde-find", "neural", "random forest",
         "gradient boost", "sklearn", "torch", "train on", "fitted to dns",
         "fit to dns", "fit to les",
     ),
