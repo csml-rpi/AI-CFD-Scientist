@@ -2931,6 +2931,13 @@ class _ImplementationVerdict(BaseModel):
         default_factory=list,
         description="Each rule of the task brief the work breaks, with the evidence. Empty if none.",
     )
+    formula_checks: List[str] = Field(
+        default_factory=list,
+        description="One line per formula the task's specification fixes: the formula as the spec "
+                    "states it, the code expression that implements it (file:line), and MATCH or "
+                    "MISMATCH, judged term by term -- brackets, operator precedence, signs, constants, "
+                    "limits. Empty only if the task specifies no formula.",
+    )
     summary: str = Field(description="Two or three sentences: what was built, what passed, what did not.")
     next_steps: List[str] = Field(
         default_factory=list,
@@ -2954,7 +2961,12 @@ _IMPL_VERDICT_PROMPT = (
     "implemented code on the task's cases.\n"
     "4. rule_violations: every rule in the task brief the work breaks, with the evidence.\n"
     "5. next_steps: if the work is not passed or not trustworthy, the concrete fixes the "
-    "evidence points to, in order.\n\n"
+    "evidence points to, in order.\n"
+    "6. formula_checks: for every formula the task's specification files fix, find the code that "
+    "implements it in the source files below and compare them term by term -- brackets, operator "
+    "precedence, signs, constants and limits. A formula whose code computes something else is a "
+    "MISMATCH even where the comment above it is right; put the exact corrected expression first "
+    "in next_steps.\n\n"
 )
 
 
@@ -8511,10 +8523,35 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             brief = _task_text(starter, max_chars=40000)
         except Exception:  # noqa: BLE001
             brief = "(task brief unavailable)"
+        # The specification and the code, not only the brief. Given TASK.md
+        # alone, the verdict could not see that a model wrote
+        # 1 + beta*S/Omega - Rref for the spec's 1 + beta*(S/Omega - Rref): it
+        # passed T0 and T1, failed T3, and its next steps said only "compare
+        # line by line" (qwen_27b_nothink/sa_production_term r1 and r3).
+        spec_text = _starter_docs(out_dir, limit=30000) or "(no specification files recorded)"
+        sources: Dict[str, Path] = {}
+        for rec in file_ledger.written_by(out_dir, "manager: impl_"):
+            rel_path = str(rec.get("path") or "")
+            if file_ledger.kind(rel_path) == "script" and rec.get("event") != "deleted":
+                sources[rel_path] = out_dir / rel_path
+        source_parts, left = [], 60000
+        for rel_path, path in sources.items():
+            if left <= 0 or not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            numbered = "\n".join(f"{n:5d}  {line}" for n, line in enumerate(text.splitlines(), 1))
+            source_parts.append(f"--- {rel_path} ---\n{numbered[:left]}")
+            left -= len(numbered)
+        source_text = "\n\n".join(source_parts) or "(no source files recorded for this implementation)"
         topic_text = str((_read_json(work / "implementation_topic.json") or {}).get("topic") or "")
         prompt = (
             _IMPL_VERDICT_PROMPT
             + f"TASK BRIEF (from {starter}):\n{brief}\n\n"
+            + f"THE TASK'S SPECIFICATION FILES:\n{spec_text}\n\n"
+            + f"THE SOURCE FILES THE IMPLEMENTATION WROTE (line-numbered):\n{source_text}\n\n"
             + f"STUDY TOPIC:\n{topic_text[:6000]}\n\n"
             + f"THE AGENT'S VERIFICATION RECORD (verification.json):\n{json.dumps(manifest, indent=2)[:6000]}\n\n"
             + f"THE TASK'S SCORER, RE-RUN BY THE FRAMEWORK NOW:\n{json.dumps(scorer_run, indent=2)[:26000]}\n\n"
@@ -8528,6 +8565,15 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             from cfd_langgraph.llm.retry import call_with_retry
 
             llm = create_langchain_llm(model=settings.model, temperature=0.0)
+            # A term-by-term formula comparison is reasoning work: a model run
+            # with thinking off gets it switched on for this one call.
+            from cfd_langgraph.llm.caching import _thinking_on
+
+            thinking = _thinking_on(llm)
+            if thinking is not None:
+                cap = getattr(llm, "max_tokens", None)
+                llm = llm.model_copy(update={"extra_body": thinking,
+                                             **({"max_tokens": 2 * cap} if isinstance(cap, int) else {})})
             judge = structured_output(llm, _ImplementationVerdict)
             verdict = call_with_retry(lambda: judge.invoke(prompt), "implementation verdict").model_dump()
             verdict["ok"] = True
@@ -8556,6 +8602,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             "results_come_from_implementation": bool(verdict.get("results_come_from_implementation")),
             "rule_violations": verdict.get("rule_violations") or [],
             "criteria": verdict.get("criteria") or [],
+            "formula_checks": verdict.get("formula_checks") or [],
             "summary": verdict.get("summary", ""),
             "next_steps": verdict.get("next_steps") or [],
             "scorer_run": {k: (v[-4000:] if isinstance(v, str) else v) for k, v in scorer_run.items()},
@@ -14055,8 +14102,28 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
     def hpc_wait_for_job(job_id: str, max_wait_s: int = 3600) -> dict:
         """Wait up to max_wait_s seconds (at most 4 h) for a job to end,
-        checking every minute; returns its status as hpc_job_status does."""
-        return _hpc_call("wait_for_job", str(job_id), max_wait_s=min(int(max_wait_s), 4 * 3600))
+        checking every minute; returns its status as hpc_job_status does.
+        It returns early when the user has sent a message, so the message is
+        read now rather than when the job ends."""
+        # A message typed during a wait is delivered at the agent's next step;
+        # inside one long wait that was up to the job's whole time limit. On
+        # the pitching-wing study the user's "prepare the other cases in
+        # parallel" sat unread behind a 2 h timing job
+        # (pitching_wing_rans_vs_iddes_20261214).
+        from cfd_langgraph.cli.activity import STEERING_QUEUE
+
+        deadline = time.time() + min(int(max_wait_s), 4 * 3600)
+        while True:
+            chunk = max(0, min(120, int(deadline - time.time())))
+            result = _hpc_call("wait_for_job", str(job_id), max_wait_s=chunk)
+            if not result.get("ok", True) or result.get("finished") or time.time() >= deadline:
+                return result
+            if STEERING_QUEUE:
+                result["waited_until_end"] = False
+                result["stopped_for_user_message"] = (
+                    "The wait stopped early because the user sent a message; the job is still "
+                    "running on Perlmutter. Read the message, then wait again if needed.")
+                return result
 
     def hpc_fetch_results(job_id: str, what: str = "light") -> dict:
         """Copy a job's results back into its local case folder.
