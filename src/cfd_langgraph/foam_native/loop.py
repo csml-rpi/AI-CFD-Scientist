@@ -54,6 +54,31 @@ def _without_case_name(case_dir: Path, rel: Path) -> Path:
     return Path(rel)
 
 
+def _without_invented_top_folder(case_dir: Path, subtasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The files of a new case without a folder every one of them was put
+    in, when that folder holds the case (its 0/, constant/ or system/): the
+    case is the case folder itself. Written into
+    cases/case_002/viscosity-ratio-10/, a case had no controlDict at its
+    top, where its Allrun and the run tools look, and its runs failed
+    ("cannot find file .../case_002/system/controlDict"; agent_solver_live
+    run_20261206_1648). Only for a case written from nothing: a seeded case
+    (copied in after this) or one that already has its folders may hold a
+    copy of itself on purpose (a timing_case/)."""
+    paths = [Path(str(s.get("folder_name") or "")) / str(s.get("file_name") or "") for s in subtasks]
+    if not paths or any(p.is_absolute() or len(p.parts) < 2 for p in paths):
+        return subtasks
+    if any((Path(case_dir) / d).exists() for d in _CASE_FILE_DIRS):
+        return subtasks
+    top = paths[0].parts[0]
+    if (top in _CASE_FILE_DIRS or top in (".", "..") or any(p.parts[0] != top for p in paths)
+            or not any(p.parts[1] in _CASE_FILE_DIRS for p in paths)):
+        return subtasks
+    print(f"[foam-native] every file was put in {top}/; written at the case's top instead", flush=True)
+    return [{**s, "folder_name": p.parent.relative_to(top).as_posix() if len(p.parts) > 2 else "",
+             "file_name": p.name}
+            for s, p in zip(subtasks, paths)]
+
+
 # What a solver's run script (DAFoam's runScript.py) may become when it is
 # written or edited. Told only to compute what the requirement asks, the model
 # grew the 77-line starter script to 1,700-2,600 lines with up to 109 checks of
@@ -1629,6 +1654,8 @@ def _run_script(cmd: List[str], cwd: Path | str, env: Optional[Dict[str, str]],
     started_wall = time.time()
     launch, launch_env = (box[0], box[1]) if box is not None else (in_runtime(cmd, Path(cwd)), env)
     proc = subprocess.Popen(launch, cwd=str(cwd), env=launch_env, stdin=subprocess.DEVNULL,
+    from cfd_langgraph.credentials import hide_credentials
+    proc = subprocess.Popen(hide_credentials(in_runtime(cmd, Path(cwd))), cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                             start_new_session=True)
     # A run whose log already shows a crash and that has gone quiet is over:
@@ -1849,10 +1876,18 @@ def _run_seeded_case(
     max_time_limit_s: int,
     t0: float,
     prepare: Optional[Callable[[Path], Any]] = None,
+    mesh_only: bool = False,
 ) -> Dict[str, Any]:
     """Copy a validated case and run it. No LLM calls at all. ``prepare``, if
     given, may add output-only settings (extra function objects) to the copy
-    before it runs; it must not change the physics or the mesh."""
+    before it runs; it must not change the physics or the mesh.
+
+    ``mesh_only``: check the copied mesh with checkMesh and do not solve. For a
+    mesh the user's brief fixes, where there is no refinement question for a
+    solve to answer, and the case may be one only a cluster can run: solving it
+    here ran a 5.3-million-cell, 120,000-step case on this machine until the
+    pace check stopped it, and the gate refused every case of the study
+    (pitching_wing_rans_vs_iddes_20261214)."""
     ledger = _CaseLedger(case_dir)
     _copy_case_files(base_case_seed_dir, case_dir)
     own_allrun = _copy_own_allrun(base_case_seed_dir, case_dir)
@@ -1877,7 +1912,16 @@ def _run_seeded_case(
         )
     )
     allrun_path = case_dir / "Allrun"
-    if not own_allrun:
+    if mesh_only:
+        # Written as its own script, not the case's: its Allrun would solve.
+        allrun_path = case_dir / "Allrun.meshcheck"
+        allrun_path.write_text("\n".join([
+            "#!/bin/sh", 'cd "${0%/*}" || exit 1', '. "$WM_PROJECT_DIR/bin/tools/RunFunctions"', "",
+            *(["runApplication blockMesh"] if (case_dir / "system" / "blockMeshDict").is_file()
+              and not (case_dir / "constant" / "polyMesh").is_dir() else []),
+            "runApplication checkMesh", ""]))
+        allrun_path.chmod(0o755)
+    elif not own_allrun:
         allrun_path.write_text(allrun_mod.build_mesh_and_solve_allrun(
             solver, case_dir=case_dir, mesh_given=mesh_given))
         allrun_path.chmod(0o755)
@@ -1886,17 +1930,19 @@ def _run_seeded_case(
 
     remaining = max(60, max_time_limit_s - int(time.monotonic() - t0))
     ledger.before_run(1)
-    returncode, out, err, _ = run_script(["./Allrun"], case_dir, allrun_env, remaining)
+    returncode, out, err, _ = run_script([f"./{allrun_path.name}"], case_dir, allrun_env, remaining)
     allrun_out = out + "\n" + err
     _write_case_file(case_dir / "Allrun.out", allrun_out)
+    (case_dir / ("Allrun.meshcheck.out" if mesh_only else "Allrun.out")).write_text(allrun_out)
     ledger.after_run(1)
 
     mesh_errors = mesh_check_errors(case_dir)
     success = (
         returncode == 0
-        and _solver_ended_cleanly(case_dir, solver)
+        and (mesh_only or _solver_ended_cleanly(case_dir, solver))
         and not _has_fatal(case_dir)
         and not mesh_errors
+        and (not mesh_only or (case_dir / "log.checkMesh").is_file())
     )
     # A failure here is NOT something a review loop can repair: the case was
     # not authored, it was copied from the study's own validated base case.
@@ -1907,12 +1953,14 @@ def _run_seeded_case(
         "case_solver": solver,
         "loop_count": 1,
         "seed_only": True,
+        **({"mesh_only": True} if mesh_only else {}),
         "base_case_seed_dir": str(base_case_seed_dir),
         "mesh_check_errors": mesh_errors,
         "error": "" if success else (
-            "The validated base case did not run cleanly as copied. This was not "
-            "generated, so it cannot be fixed by rewriting case files — check the "
-            "base case itself."
+            ("The copied mesh did not pass checkMesh; see log.checkMesh." if mesh_only else
+             "The validated base case did not run cleanly as copied. This was not "
+             "generated, so it cannot be fixed by rewriting case files — check the "
+             "base case itself.")
         ),
     }
     (case_dir / "run_result.json").write_text(json.dumps(result, indent=2))
@@ -2748,6 +2796,7 @@ def run_foam_case(
     base_case_seed_dir: Path | None = None,
     seed_only: bool = False,
     prepare: Optional[Callable[[Path], Any]] = None,
+    mesh_only: bool = False,
     start_case_dir: Path | None = None,
     given_files: Optional[Dict[str, Path]] = None,
     carried_files: Optional[Dict[str, Path]] = None,
@@ -2789,7 +2838,7 @@ def run_foam_case(
         return _run_seeded_case(
             Path(base_case_seed_dir), case_dir, openfoam_path=openfoam_path,
             max_loop=max_loop, max_time_limit_s=max_time_limit_s, t0=t0,
-            prepare=prepare,
+            prepare=prepare, mesh_only=mesh_only,
         )
 
     # The mesh is the one the study's mesh-independence check selected; a
@@ -2871,7 +2920,9 @@ def run_foam_case(
                   "the mesh is not written as text", flush=True)
             continue
         safe.append(subtask)
-    subtasks = safe
+    seeded = given_files or any(d is not None for d in (mesh_seed_case_dir, functions_seed_case_dir,
+                                                        base_case_seed_dir))
+    subtasks = safe if seeded else _without_invented_top_folder(case_dir, safe)
     _remove_pattern_named_files(case_dir)
     given_mesh = any(d is not None and _prescribed_mesh(Path(d)) for d in (mesh_seed_case_dir, base_case_seed_dir))
     if given_mesh:
@@ -3041,6 +3092,25 @@ def run_foam_case(
         "\n\nThe case's Allrun, and every script it runs, start with the case's OpenFOAM environment "
         "already loaded: a script does not source OpenFOAM's etc/bashrc again. Sourced under "
         "\"set -e\", that file stops the shell at once with exit code 1 and prints nothing.")
+    # Where the Allrun runs in a study that may use Perlmutter. Told nothing,
+    # every case of a 5.3M-cell pitching-wing study wrote an Allrun that refused
+    # to run off Perlmutter ("run this script on Perlmutter", "requires exactly
+    # 4 nodes and 480 tasks", "sbatch is unavailable"); each exit was read as a
+    # failed run and sent back for repair, and no case ever reached the pace
+    # stop that hands it to the hpc-runner
+    # (pitching_wing_rans_vs_iddes_20261214, case_001-003).
+    if os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") == "1":
+        solver_notes += (
+            f"\n\nWhere the case runs: its Allrun is run here, on this workstation ({os.cpu_count()} "
+            "cores), with no batch system, and does only the light steps: checks (checkMesh), "
+            "setting fields and dictionaries, preparing what the solve and its post-processing "
+            "read. It does not start the solver run itself. The solve, on many cores, happens on NERSC "
+            "Perlmutter: the hpc-runner takes this same case folder there, decomposes it and runs "
+            "the solver. An Allrun that does the light steps cleanly and stops before the solver is "
+            "the case ready for Perlmutter. No sbatch, srun, module load, job scripts, host or NERSC "
+            "checks in the Allrun, and no node or task count it refuses to run without: a "
+            "requirement naming Perlmutter nodes or tasks is met by the hpc-runner, not by the "
+            "Allrun.")
     # The exact solve command. Told only that the case "is solved by running
     # python runScript.py", a DAFoam lift-curve case made --aoa a required
     # argument and put its sweep over angles in a runCampaign.py nothing ran;
@@ -3309,6 +3379,8 @@ def run_foam_case(
     # and their records named a start-up line as the error
     # (shelf_demo_dafoam_20261015_1318).
     time_up = ""
+    hpc_ready = False  # stopped for pace in a study that can run it on Perlmutter
+    prepared_for_hpc = False  # Allrun did the light steps cleanly; the solve is Perlmutter's
     slow_stops = 0  # runs stopped for not fitting the time they had
     # A case the review could not change is not run again: every edit refused
     # (a given file) or failed left the same failing script, which was then
@@ -3361,6 +3433,18 @@ def run_foam_case(
             break
         if timed_out and (PACE_NOTE in err or CAP_NOTE in err):
             slow_stops += 1
+            # A study that may run cases on Perlmutter has somewhere to run a
+            # case too costly for this machine, so the case is left as it is
+            # written rather than made cheaper. Without this the stop's own
+            # advice (a shorter endTime, a larger time step, fewer cells) was
+            # the only way forward offered, and following it changes the study.
+            if os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") == "1":
+                time_up = ("At its pace this case cannot finish on this machine. This study can run "
+                           "cases on NERSC Perlmutter, so the case was left as written, not made "
+                           "cheaper: if it is set up as its requirement asks, it is ready for the "
+                           "hpc-runner as it is.")
+                hpc_ready = True
+                break
             if slow_stops >= _SLOW_STOPS:
                 time_up = (f"{slow_stops} runs of this case were stopped because at their pace they could "
                            "not finish in the time a run has"
@@ -3382,6 +3466,18 @@ def run_foam_case(
         )
         if clean:
             success = True
+            break
+        # Prepared here, solved on Perlmutter: in a study that runs its solves
+        # there, an Allrun that did the light steps cleanly and stopped before
+        # the solver is the case ready for the hpc-runner, not a failed run.
+        # Read as a failure, every case of the pitching-wing study was sent back
+        # for repair run after run, and none reached Perlmutter
+        # (pitching_wing_rans_vs_iddes_20261214, case_001-003).
+        if (os.environ.get("CFD_HPC_ALLOW_SUBMIT", "") == "1" and returncode == 0
+                and not _has_fatal(case_dir) and not mesh_check_errors(case_dir)
+                and (not solver_log.is_file() or _solver_ran_no_steps(case_dir, case_info["case_solver"]))):
+            prepared_for_hpc = True
+            hpc_ready = True
             break
         if loop_count >= max_loop:
             break
@@ -3479,7 +3575,11 @@ def run_foam_case(
 
     # Stage 9 — run_result.json
     wall_time_s = round(time.monotonic() - t0, 1)
-    status = "success" if success else "failed"
+    status = "success" if success else ("ready_for_hpc" if hpc_ready else "failed")
+    if prepared_for_hpc:
+        time_up = ("Prepared here: the Allrun's light steps ran cleanly and it stopped before the "
+                   "solver, as this study solves on NERSC Perlmutter. The case is ready for the "
+                   "hpc-runner as it is; it has not been solved yet.")
     run_result = {
         "status": status,
         "success": success,
@@ -3489,8 +3589,11 @@ def run_foam_case(
         "loop_count": loop_count,
         "max_loop": max_loop,
         "wall_time_s": wall_time_s,
-        "error_logs": [] if success else [m for m in (time_up, unchanged, unmeetable) if m] + [error_summary(case_dir)],
-        "stopped_by_time_limit": bool(time_up),
+        "error_logs": ([] if success else [time_up] if prepared_for_hpc
+                       else [m for m in (time_up, unchanged, unmeetable) if m] + [error_summary(case_dir)]),
+        "stopped_by_time_limit": bool(time_up) and not prepared_for_hpc,
+        **({"too_costly_here_ready_for_hpc": True} if hpc_ready and not prepared_for_hpc else {}),
+        **({"prepared_here_ready_for_hpc": True} if prepared_for_hpc else {}),
         "requirement_unmeetable": unmeetable,
         # What the review tried, and what was refused or failed, run by run.
         # Kept only in memory, a record that said "the review changed no file"
@@ -3719,6 +3822,10 @@ def _run_post(case_dir: Path, env: Optional[Dict[str, str]], timeout_s: float) -
                     "log": "log.Allrun.post", "log_tail": why}
     ledger = _CaseLedger(case_dir)
     ledger.before_run(1, "post-processing run")
+    from cfd_langgraph.credentials import hide_credentials
+    proc = subprocess.Popen(hide_credentials(["bash", "Allrun.post"]), cwd=str(case_dir), env=run_env,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, start_new_session=True)
     try:
         proc = subprocess.Popen(launch, cwd=str(case_dir), env=launch_env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,

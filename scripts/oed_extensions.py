@@ -2583,6 +2583,7 @@ def author_and_selftest(
     metric_name = metric["name"]
     safe = re.sub(r"[^A-Za-z0-9_]+", "_", metric_name)
     cand_path = out_dir / f"compare_{safe}.py"
+    passing_sources: Dict[int, str] = {}
     log_path = out_dir / f"{safe}_attempt_log.json"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2861,6 +2862,13 @@ def author_and_selftest(
             rec["verifier_discrepancy_class"] = vres.get("discrepancy_class", "")
 
         attempt_history.append(rec)
+        # Every attempt writes the same file, so the code of a passing attempt
+        # is gone once a later one is authored. Kept here so a best-effort bind
+        # restores the code it reports. Measured on closure_codex_sol_high_20261130:
+        # attempt 8 passed (0.1304) and was bound, but the file held attempt 10,
+        # which scored nan, so setup refused the baseline.
+        if st["ok"] and prev_source:
+            passing_sources[attempt] = prev_source
 
         # Increment per-method counter (verifier WRONG also counts).
         if use_pyvista:
@@ -2980,6 +2988,9 @@ def author_and_selftest(
     selftest_passers = [r for r in attempt_history if r.get("selftest_ok")]
     if selftest_passers:
         chosen = selftest_passers[-1]
+        chosen_source = passing_sources.get(chosen.get("attempt"))
+        if chosen_source:
+            cand_path.write_text(chosen_source, encoding="utf-8")
         return {
             "path": chosen.get("path") or (str(cand_path) if cand_path.is_file() else ""),
             "origin": "authored",

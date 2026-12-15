@@ -36,3 +36,8 @@ prompt_toolkit>=3.0.43
 deepagents>=0.7.6
 psutil>=7.0
 langgraph-checkpoint-sqlite>=2.0
+
+# Equation discovery from data (sparse regression: SINDy, PDE-FIND), for fitted
+# candidates that look for a governing equation rather than a black-box model;
+# candidates may not install packages at run time, so it has to be here
+pysindy>=2.1

@@ -404,6 +404,10 @@ class Sandbox:
         if _cs.needed(self.run_dir) and _cs.recover():
             self._strict_unsafe = ("refused: folders an earlier sandboxed run wrote could not be "
                                    "made safe; nothing more runs here until they are")
+        # Time this candidate's solver runs spent queued for a machine slot
+        # (see _SOLVER_SHIM); it is not the candidate's time and is given back.
+        self.wait_log = self.run_dir / "agentic_solver_waits.log"
+        self.wait_credit_cap: Optional[float] = None
         self._launches_before = self._launch_count()
         # Per-path write counter for the perfectionism-stall circuit-breaker.
         # Generic across topics — any file written more than
@@ -871,12 +875,42 @@ class Sandbox:
         else:
             self._bash_repeats[key] = {"signature": signature, "count": 1, "rc": result.get("rc")}
 
+    def slot_wait_credit(self) -> float:
+        """Seconds this candidate's runs have spent waiting for a machine
+        slot, overlaps merged, capped at ``wait_credit_cap``. A wall-clock
+        fence that counted the queue would fail a candidate for the machine
+        being busy: on closure_codex_sol_high_20261130 that is how nine
+        hours passed with nothing scored."""
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_cfd_machine_slots", _MACHINE_SLOTS_SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)  # type: ignore[union-attr]
+            credit = float(module.wait_seconds(self.wait_log))
+        except Exception:
+            return 0.0
+        if self.wait_credit_cap is not None:
+            credit = min(credit, float(self.wait_credit_cap))
+        return credit
+
+    def _close_open_waits(self) -> None:
+        try:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("_cfd_machine_slots", _MACHINE_SLOTS_SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)  # type: ignore[union-attr]
+            module.close_open_waits(self.wait_log)
+        except Exception:
+            pass
+
     def _bash_ceiling(self) -> int:
         """Longest a single command may run, trimmed by the candidate's own
         wall-clock fence when it has one: no command may outlive the candidate."""
         ceiling = int(self.max_bash_timeout)
         if self.deadline is not None:
-            ceiling = min(ceiling, max(1, int(self.deadline - time.time())))
+            ceiling = min(ceiling, max(1, int(self.deadline + self.slot_wait_credit() - time.time())))
         return max(1, ceiling)
 
     def _bash_allowance(self, requested: Optional[int]) -> int:
@@ -984,7 +1018,8 @@ class Sandbox:
         # The solver wrappers first: each launch is logged, then the real
         # solver runs (Sandbox.solver_invocations).
         shim = ":".join(d for d in (_solver_shim_dir(self._cost_names), shim) if d)
-        launches = f"export CFD_SOLVER_LAUNCH_LOG=\"{self.launch_log}\" && "
+        launches = (f"export CFD_SOLVER_LAUNCH_LOG=\"{self.launch_log}\" "
+                    f"CFD_SOLVER_WAIT_LOG=\"{self.wait_log}\" && {_thread_cap_exports()} && ")
         full = (f"{prefix}{launches}export PATH=\"{shim}:$PATH\" && {cmd}" if shim
                 else f"{prefix}{launches}{cmd}")
         bwrap = shutil.which("bwrap")
@@ -1060,6 +1095,32 @@ class Sandbox:
                 return {"ok": False, "error": f"refused: {exc}"}
         else:
             sandbox_cmd = self._plain_shell(bwrap, hidden, accelerators, cwd_p, full)
+            if entry.get("action") == "reveal":
+                sandbox_cmd += ["--ro-bind", entry["path"], entry["path"]]
+        try:
+            self.run_dir.relative_to(Path("/tmp"))
+            run_is_under_tmp = True
+        except ValueError:
+            run_is_under_tmp = False
+        if not run_is_under_tmp:
+            sandbox_cmd += ["--tmpfs", "/tmp"]
+        # Credentials stay out of the build shell: with the NERSC key a script
+        # could reach Perlmutter around the hpc_* tools and their limits.
+        for cred in (".superfacility", ".superfacility_old", ".ssh", ".aws"):
+            cred_dir = Path.home() / cred
+            if cred_dir.is_dir():
+                sandbox_cmd += ["--tmpfs", str(cred_dir.resolve())]
+        sandbox_cmd += [
+            "--bind", str(self.run_dir), str(self.run_dir),
+            "--proc", "/proc",
+            "--dev", "/dev",
+        ]
+        sandbox_cmd += _accelerator_sandbox_args()
+        sandbox_cmd += _network_args()
+        sandbox_cmd += [
+            "--chdir", str(cwd_p),
+            "bash", "-lc", full,
+        ]
         t = self._bash_allowance(timeout)
         # Said up front when the allowance is cut, not discovered at the kill:
         # an agent that asked for 6500 s and silently got 4816 s planned the
@@ -1106,6 +1167,38 @@ class Sandbox:
             tidied = self._strict_finish(strict_token)
             if tidied:
                 terr = (terr or "") + "\n" + tidied
+        proc = subprocess.Popen(
+            sandbox_cmd,
+            text=True,
+            # Replaced, not raised: a command whose output was cut mid-character
+            # (`head -c`) or held non-UTF-8 bytes used to raise
+            # UnicodeDecodeError, and the agent got no output at all.
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        credit_at_start = self.slot_wait_credit()
+        launched = time.time()
+        out = err = None
+        timed_out_now = False
+        while True:
+            # Time queued for a machine slot during this command is added
+            # back, so a solver waiting its turn is not killed for waiting.
+            remaining = launched + t + (self.slot_wait_credit() - credit_at_start) - time.time()
+            if remaining <= 0:
+                timed_out_now = True
+                break
+            try:
+                out, err = proc.communicate(timeout=min(remaining, 60.0))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if timed_out_now:
+            self._kill_process_group(proc)
+            tout, terr = proc.communicate()
+            self._close_open_waits()
             ceiling = self._bash_ceiling()
             note = (
                 f"Stopped after {t}s, the time this command was allowed, and "
@@ -1136,6 +1229,7 @@ class Sandbox:
             self._kill_process_group(proc)
             self._strict_finish(strict_token)
             raise
+        self._close_open_waits()
         out = out or ""
         err = err or ""
         tidied = self._strict_finish(strict_token)
@@ -1921,8 +2015,48 @@ if [ -n "${{CFD_SOLVER_LAUNCH_LOG:-}}" ] && [ "$rank" = "0" ]; then
     printf '%s\t%s\t%s\n' "$(date +%s)" "{name}" "$PWD" >> "$CFD_SOLVER_LAUNCH_LOG" 2>/dev/null
 fi
 PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$here" | paste -sd: -)"
+# A machine-wide slot first (cfd_langgraph/scheduling/machine_slots.py), held
+# for the life of the run: a run started here is invisible to the manager's
+# coordinator, and ~37 builders' own fits plus another study once left every
+# solver with 41% of a core. Rank 0 of a parallel run takes one slot per rank;
+# the other ranks take none, so a half-started job cannot hold slots.
+size="${{OMPI_COMM_WORLD_SIZE:-${{PMI_SIZE:-1}}}}"
+if [ "$rank" = "0" ] && [ -x "{python}" ] && [ -f "{slots}" ]; then
+    exec "{python}" "{slots}" exec --count "$size" -- {name} "$@"
+fi
 exec {name} "$@"
 """
+
+
+_MACHINE_SLOTS_SCRIPT = str(
+    Path(__file__).resolve().parent.parent / "src" / "cfd_langgraph" / "scheduling" / "machine_slots.py"
+)
+
+
+def _thread_cap_exports() -> str:
+    """Shell exports capping math-library threads per command. Unset, numpy,
+    torch and BLAS each start one thread per CPU; ~45 AirfRANS candidates
+    training at once on 128 cores, each so threaded, is part of what left the
+    closure study's solvers at 41% of a core. A value the command sets itself
+    still wins."""
+    n = str(max(1, int(os.environ.get("CFD_SCIENTIST_THREADS_PER_JOB") or 4)))
+    names = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+             "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+    return "export " + " ".join(f"{v}=${{{v}:-{n}}}" for v in names)
+
+
+def _ensure_machine_slots() -> None:
+    """Make the shared slot files on the host; inside a sandbox the folder is
+    read-only, and a wrapper that finds no gate runs its solver unthrottled."""
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("_cfd_machine_slots", _MACHINE_SLOTS_SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+        module.ensure_slots()
+    except Exception:
+        pass
 
 
 def _solver_shim_dir(names: Sequence[str] = _SOLVER_NAMES) -> str:
@@ -1931,14 +2065,17 @@ def _solver_shim_dir(names: Sequence[str] = _SOLVER_NAMES) -> str:
     try:
         import hashlib
 
-        key = hashlib.sha1(_SOLVER_SHIM.encode("utf-8") + "|".join(names).encode()).hexdigest()[:10]
+        key = hashlib.sha1(_SOLVER_SHIM.encode("utf-8") + "|".join(names).encode()
+                           + sys.executable.encode()).hexdigest()[:10]
+        _ensure_machine_slots()
         shim = Path(__file__).resolve().parent.parent / ".cache" / "solver_bin" / key
         shim.mkdir(parents=True, exist_ok=True)
         for name in names:
             path = shim / name
             if not path.is_file():
                 tmp = shim / f".{name}.tmp{os.getpid()}"
-                tmp.write_text(_SOLVER_SHIM.format(name=name))
+                tmp.write_text(_SOLVER_SHIM.format(name=name, python=sys.executable,
+                                                   slots=_MACHINE_SLOTS_SCRIPT))
                 tmp.chmod(0o755)
                 tmp.replace(path)
         return str(shim)
@@ -2447,10 +2584,16 @@ def run_agent_loop(
     # ceiling is trimmed to whatever is left of this fence.
     if wall_clock_enabled:
         sandbox.deadline = started + timeout_s
+        # Slot waits are given back, up to twice the fence; the manager's own
+        # backstop on this process sits above that (manager/tools.py).
+        sandbox.wait_credit_cap = 2.0 * timeout_s
+
+    def _over_fence() -> bool:
+        return time.time() - started > timeout_s + sandbox.slot_wait_credit()
 
     done_refusals = 0
     for turn in range(1, max_turns + 1):
-        if wall_clock_enabled and time.time() - started > timeout_s:
+        if wall_clock_enabled and _over_fence():
             aborted_reason = f"timeout after {timeout_s}s"
             log(f"\n# {aborted_reason}")
             break
@@ -2470,7 +2613,7 @@ def run_agent_loop(
         short_retries = 0
         provider_retries = 0
         while True:
-            if wall_clock_enabled and time.time() - started > timeout_s:
+            if wall_clock_enabled and _over_fence():
                 break
             tries += 1
             try:
@@ -2496,7 +2639,7 @@ def run_agent_loop(
                     if wait is None:
                         break
                     if wall_clock_enabled:
-                        wait = min(wait, max(0.0, timeout_s - (time.time() - started)))
+                        wait = min(wait, max(0.0, timeout_s + sandbox.slot_wait_credit() - (time.time() - started)))
                     provider_retries += 1
                     log(f"# provider refused the call ({type(exc).__name__}: {str(exc)[:160]}); "
                         f"waiting {wait:.0f}s before retry {provider_retries}/{len(PROVIDER_WAITS_S)}.")
@@ -2646,7 +2789,7 @@ def run_agent_loop(
         # The budget was stated once, in the brief, and never again: an agent
         # thirty turns in had no way to see how much of it was left.
         if wall_clock_enabled and isinstance(tool_result, dict):
-            tool_result["time_left_s"] = max(0, int(timeout_s - (time.time() - started)))
+            tool_result["time_left_s"] = max(0, int(timeout_s + sandbox.slot_wait_credit() - (time.time() - started)))
         # Same reasoning as time_left_s: a budget stated once, thirty turns
         # ago, is a budget the agent can no longer see. Solver runs are the
         # scarcer of the two, so they are the one it must not lose track of.
@@ -2719,8 +2862,8 @@ def run_agent_loop(
                     "call done with what you have, saying in its summary what is incomplete.")
             # The clock runs out too, usually first: slau_r8 had 270 turns but 27
             # minutes left, with its results in hand and its record unwritten.
-            elif wall_clock_enabled and timeout_s - (time.time() - started) <= FINISH_WARNING_FRACTION * timeout_s:
-                minutes = max(0, int((timeout_s - (time.time() - started)) // 60))
+            elif wall_clock_enabled and timeout_s + sandbox.slot_wait_credit() - (time.time() - started) <= FINISH_WARNING_FRACTION * timeout_s:
+                minutes = max(0, int((timeout_s + sandbox.slot_wait_credit() - (time.time() - started)) // 60))
                 tool_result["finish_now"] = (
                     f"About {minutes} minute(s) of this session's time left. Start nothing new: write "
                     "what the task needs recorded (the verification record and the report) from what "
