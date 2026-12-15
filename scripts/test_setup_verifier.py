@@ -68,6 +68,19 @@ def _provider_live() -> bool:
 GHIA_U = "starter_lid_driven_cavity/reference_data/ghia1982_u_vertical_centreline.csv"
 GHIA_V = "starter_lid_driven_cavity/reference_data/ghia1982_v_horizontal_centreline.csv"
 
+# starter_*/ is gitignored, so the cavity starter exists only in the checkout it
+# was copied into; a worktree or fresh clone has none, and every check below
+# would then be reading a file that is not there. The reference files are
+# rebuilt here with their real headers, and tools resolves relative paths
+# against this stand-in root instead of the repository.
+FIX = Path(tempfile.mkdtemp()).resolve()
+(FIX / GHIA_U).parent.mkdir(parents=True)
+(FIX / GHIA_U).write_text("y,u_Re100,u_Re400,u_Re1000\n1.0000,1.00000,1.00000,1.00000\n"
+                          "0.9766,0.84123,0.75837,0.65928\n0.9688,0.78871,0.68439,0.57492\n")
+(FIX / GHIA_V).write_text("x,v_Re100,v_Re400,v_Re1000\n1.0000,0.00000,0.00000,0.00000\n"
+                          "0.9688,-0.05906,-0.12146,-0.21388\n0.9609,-0.07391,-0.15663,-0.27669\n")
+mt._REPO_ROOT = FIX
+
 BAD_SPEC = [
     {
         "name": "RMS_u",
@@ -102,7 +115,7 @@ def _check_item(schema):
 
 
 print("== 1. the inventory shows what is really in each file")
-inv = mt._reference_excerpt(ROOT / GHIA_U)
+inv = mt._reference_excerpt(FIX / GHIA_U)
 check("the real header is shown", "y,u_Re100,u_Re400,u_Re1000" in inv, inv)
 check("the invented column is not", "u_Ulid" not in inv)
 
@@ -190,7 +203,7 @@ class _StudyLLM:
 def _seed(out_dir: Path, spec: list | None) -> None:
     (out_dir / "user_prompt.txt").write_text("Lid-driven cavity at Re = 100, compared with Ghia (1982).")
     (out_dir / "starter_understanding.json").write_text(json.dumps({
-        "starter_dir": str(ROOT / "starter_lid_driven_cavity"),
+        "starter_dir": str(FIX / "starter_lid_driven_cavity"),
         "reference_data": {"quantities": ["u", "v"], "usage_guidance": "compare centreline profiles"},
         "flow_parameters": {"Re": 100},
     }))
@@ -272,7 +285,12 @@ print("== 6. the mesh gate hands that reason to the model")
 gate_src = (ROOT / "src" / "cfd_langgraph" / "manager" / "tools.py").read_text()
 refusal = gate_src.split("mesh gate cannot judge convergence")[1][:1600]
 check("the refusal quotes the extractor's own reason", "extractor's own reason" in refusal)
-check("it points at the spec that caused it", "study_metrics.json" in refusal)
+# Since the mesh-gate redesign (acb6dc7) the gate measures solution-only
+# quantities (mesh_assessment.solution_quantities), never the reference files
+# study_metrics.json names, so that spec cannot be what failed here; a bad
+# spec is caught and corrected up front (section 3). What the refusal must
+# still give is a way back: re-measure, or judge on other quantities.
+check("it says how to change what the gate judges", "metrics=[...]" in refusal)
 check("the why_null keys are not listed back as if they were metrics",
       "__why_null" in gate_src.split("available = sorted")[1][:200])
 

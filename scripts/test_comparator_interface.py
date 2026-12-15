@@ -188,7 +188,10 @@ with tempfile.TemporaryDirectory() as tmp:
 
 print("== 4. the mesh gate does not score against reference data")
 gate_src = (ROOT / "src" / "cfd_langgraph" / "manager" / "tools.py").read_text()
-gate = gate_src.split("def run_mesh_gate(")[1].split("\n    def ")[0]
+# run_mesh_gate is a thin wrapper (seed, condition, lock); the gate itself is
+# _run_mesh_gate (split out in 10f4d71). Check both.
+gate = "".join(gate_src.split(f"def {name}(")[1].split("\n    def ")[0]
+               for name in ("run_mesh_gate", "_run_mesh_gate"))
 check("no comparator in the gate", "comparator" not in gate)
 check("the gate measures solution-only quantities", "solution_quantities" in gate)
 

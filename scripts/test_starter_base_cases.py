@@ -220,7 +220,10 @@ import os  # noqa: E402
 
 from cfd_langgraph.starter_cases import top_level_cases  # noqa: E402
 
-MIXED = Path("/mnt/sda1/cfd_solver_shelf/builds/DAFoam/own_openfoam-v2506/starters/convergent_channel_reg343_nn")
+# The starter lives in the shelf's DAFoam build, and DAFoam is only known to run
+# on its own OpenFOAM when that shelf is the one read (as test_shelf_examples).
+os.environ.setdefault("CFD_SCIENTIST_SHELF", "/mnt/sda1/cfd_solver_shelf")
+MIXED = Path(os.environ["CFD_SCIENTIST_SHELF"]) / "builds/DAFoam/own_openfoam-v2506/starters/convergent_channel_reg343_nn"
 with tempfile.TemporaryDirectory() as tmp:
     nested = Path(tmp) / "starter"
     for case in ("one", "two", "two/mesh_study/L1"):

@@ -51,8 +51,10 @@ _TOOLS_SPEC = """You have four tools. Call exactly one per turn.
 
   run_bash    {"tool": "run_bash", "args": {"cmd": "<command>", "cwd": "<absolute path inside the case folder>", "timeout": <seconds, optional>}}
       Run a shell command with the installed OpenFOAM loaded. The machine is read-only
-      except the case folder and a private /tmp. Returns {rc, stdout, stderr, timeout,
-      error_summary}; you see the last 6000 characters of each.
+      except the case folder and a private /tmp, which is new and empty for every
+      command and gone when it ends (keep what a later command needs in the case
+      folder). Returns {rc, stdout, stderr, timeout, error_summary}; you see the last
+      6000 characters of each.
 
   done        {"tool": "done", "args": {"summary": "...", "changes_file": "..."}}
       Signal completion, only once the check command prints "ok": true.

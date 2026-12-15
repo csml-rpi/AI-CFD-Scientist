@@ -1,6 +1,12 @@
-"""Standalone driver to exercise metric_setup against the already-prepared run dir.
-Adds verbose, immediate stderr printing so we can see exactly where the
-agent loop fails or hangs.
+"""Debug driver: run metric_setup against an already-prepared run folder,
+with every step printed to stderr, to see where the setup agent fails or
+hangs. Not a test: it calls the configured model and writes metric_specs.json
+and comparators/ into that run folder.
+
+    python scripts/debug_metric_setup.py <run_dir> <starter_dir> [topic]
+
+Was scripts/test_metric_setup.py, with the run folder of an old copy of the
+repo written in, so every test run called a model and wrote into that folder.
 """
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ from pathlib import Path
 
 THIS = Path(__file__).resolve().parent
 sys.path.insert(0, str(THIS))
+sys.path.insert(0, str(THIS.parent / "src"))
 
 import metric_setup  # noqa: E402
 
@@ -52,8 +59,11 @@ metric_setup._run_setup_agent = _verbose_run_setup_agent
 
 
 if __name__ == "__main__":
-    run_dir = "/home/somasn/Desktop/cfd-scientist-arch-change/runs/oed_turbulence_model_sonnet_46_multi_metric"
-    topic = ("Open-ended discovery: find a novel SA model modification for "
+    if len(sys.argv) < 3:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    run_dir, starter_dir = sys.argv[1], sys.argv[2]
+    topic = sys.argv[3] if len(sys.argv) > 3 else ("Open-ended discovery: find a novel SA model modification for "
              "periodic hill flow at Re=5600 that beats baseline SA and available "
              "literature. Evaluate candidates against DNS using THREE metrics: "
              "(1) Cf RMSE along the lower wall, (2) reattachment length "
@@ -64,7 +74,7 @@ if __name__ == "__main__":
     args = argparse.Namespace(
         run_dir=run_dir,
         topic=topic,
-        starter_dir="/home/somasn/Desktop/cfd-scientist-arch-change/starter",
+        starter_dir=starter_dir,
         baseline_case_dir=f"{run_dir}/baseline_case/case",
         baseline_metrics=f"{run_dir}/baseline_metrics.json",
         reference_data_manifest=f"{run_dir}/reference_data_manifest.json",

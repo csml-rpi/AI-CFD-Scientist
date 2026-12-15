@@ -116,7 +116,13 @@ def _capped(spec: SubAgent, precheck: Optional[Callable[[], Optional[str]]] = No
         name = spec["name"]
 
         def _config(config: Any) -> Dict[str, Any]:
-            return {**(config or {}), "recursion_limit": _SUBAGENT_STEP_LIMIT}
+            # The config handed down carries the manager's lc_agent_name, and a
+            # config passed to a graph wins over the name the graph was compiled
+            # with; restated here, or every subagent's calls are filed under
+            # "cfd-scientist-manager" in the token accounting.
+            config = dict(config or {})
+            config["metadata"] = {**(config.get("metadata") or {}), "lc_agent_name": name}
+            return {**config, "recursion_limit": _SUBAGENT_STEP_LIMIT}
 
         def _refused_start() -> Any:
             reason = precheck() if precheck is not None else None

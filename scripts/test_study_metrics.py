@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -176,8 +177,13 @@ def test_comparator_search_reaches_the_reference_directory() -> None:
     from pathlib import Path as _P
 
     source = _P("scripts/open_ended_discovery.py").read_text(encoding="utf-8")
-    block = source[source.index("# Resolve comparators for each metric"):][:2000]
-    check("the starter's parent is searched", "starter_dir.resolve().parent" in block)
+    block = source[source.index("# Resolve comparators for each metric"):]
+    block = block[:block.index("_oedx.resolve_metric_comparators(")]
+    # 84f92ca stopped searching starter_dir's parent: it is the repo root, and
+    # a large unrelated repo script outscored the study's own comparator. The
+    # reference-data directory beside the case is reached through ref_files.
+    check("the starter's parent (the repo root) is not searched",
+          "search_roots.append(starter_dir.resolve().parent)" not in block)
     check("every reference file's directory is searched", "for _rf in ref_files" in block)
     check("roots are de-duplicated", "not in search_roots" in block)
 
@@ -196,7 +202,7 @@ def test_comparator_search_reaches_the_reference_directory() -> None:
     check("searching only the case directory misses it", "cf_rmse" not in case_only, detail=str(case_only))
 
     with_refs = discover_existing_comparators(
-        search_roots=[starter.resolve(), starter.resolve().parent, reference.parent.resolve()],
+        search_roots=[starter.resolve(), reference.parent.resolve()],
         metrics=[{"name": "cf_rmse", "ref_column": "cf_dns_exactmatch"}],
     )
     check(
@@ -262,6 +268,33 @@ class _PathLLM:
         return _R()
 
 
+@contextmanager
+def _fixture_repo_root():
+    """A stand-in repository root holding the starter files these tests read.
+
+    starter_*/ is gitignored, so the real starter exists only in the checkout
+    it was copied into; a worktree or fresh clone has none, and every path
+    below then "does not exist". Paths are resolved against tools._REPO_ROOT,
+    so that is pointed here for the duration. A data file outside the starter
+    stands in for the rest of the repository.
+    """
+    from cfd_langgraph.manager import tools as mtools
+    root = Path(tempfile.mkdtemp()).resolve()
+    ref = root / "starter_oed_turbulence" / "reference_data"
+    ref.mkdir(parents=True)
+    (ref / "reference_exactmatch_cf.csv").write_text(
+        "x,cf_dns_exactmatch\n0.5,0.0010\n1.0,0.0020\n", encoding="utf-8")
+    (root / "starter_oed_turbulence" / "periodic_hill_sa").mkdir()
+    (root / "knowledge_bundle").mkdir()
+    (root / "knowledge_bundle" / "unrelated.json").write_text("{}", encoding="utf-8")
+    saved = mtools._REPO_ROOT
+    mtools._REPO_ROOT = root
+    try:
+        yield root
+    finally:
+        mtools._REPO_ROOT = saved
+
+
 def _decide_with_paths(paths):
     from cfd_langgraph.manager import tools as mtools
     tmp = Path(tempfile.mkdtemp())
@@ -270,7 +303,8 @@ def _decide_with_paths(paths):
         json.dumps({"starter_dir": "starter_oed_turbulence"}), encoding="utf-8"
     )
     llm = _PathLLM(paths)
-    return mtools._study_metrics(tmp, llm), llm, tmp
+    with _fixture_repo_root():
+        return mtools._study_metrics(tmp, llm), llm, tmp
 
 
 def test_reference_files_are_verified_on_disk() -> None:
@@ -306,7 +340,10 @@ def test_inventory_stays_inside_the_starter_tree() -> None:
     (tmp / "starter_understanding.json").write_text(
         json.dumps({"starter_dir": "starter_oed_turbulence"}), encoding="utf-8"
     )
-    inv = mtools._reference_file_inventory(tmp)
+    with _fixture_repo_root():
+        inv = mtools._reference_file_inventory(tmp)
+    check("a data file elsewhere in the repository is not listed",
+          not any("knowledge_bundle" in f for f in inv), detail=str(inv))
     check(
         "the inventory is the starter's data files, not the whole repository",
         0 < len(inv) < 50,

@@ -208,10 +208,10 @@ def fake_rerun(candidate_dir, *, timeout_s, prior_attempt="", repair_goal=""):
 # The tools close over the real _rerun_build_agent, so patch through the
 # closure cell rather than the module namespace.
 import inspect
-cells = dict(zip(extend.__wrapped__.__code__.co_freevars if hasattr(extend, "__wrapped__") else
-                 extend.__code__.co_freevars,
-                 (extend.__wrapped__.__closure__ if hasattr(extend, "__wrapped__") else
-                  extend.__closure__) or ()))
+# The registered tool is wrapped (progress, file ledger) one or more times;
+# the closure that holds the helper is the innermost function's.
+_inner = inspect.unwrap(extend)
+cells = dict(zip(_inner.__code__.co_freevars, _inner.__closure__ or ()))
 target = cells.get("_rerun_build_agent")
 patched = target is not None
 if patched:
@@ -438,7 +438,11 @@ case = cand / "died"
 (case / "constant" / "turbulenceProperties").write_text("RAS\n{\n RASModel M;\n}\n")
 (case / "system").mkdir(parents=True)
 (case / "system" / "controlDict").write_text("application simpleFoam;\n")
-(case / "log.simpleFoam").write_text("Starting\nEnd\n")
+# A real solver log: an OpenFOAM banner, a last step, End. The harness takes
+# nothing less as a clean finish (_case_has_clean_solver_log).
+(case / "log.simpleFoam").write_text(
+    "/*  OpenFOAM: The Open Source CFD Toolbox  */\nStarting time loop\n\nTime = 100\n"
+    "ExecutionTime = 12.3 s  ClockTime = 13 s\n\nEnd\n\n")
 
 seen = {}
 real_diag = T._diagnose_unclean_finish
@@ -494,6 +498,10 @@ b = T.build_manager_tools(get_settings(), probe)
 sets = {"manager": {f.__name__ for f in b["manager_tools"]},
         "case-runner": {f.__name__ for f in b["case_runner_tools"]},
         "oed-candidate-runner": {f.__name__ for f in b["oed_candidate_tools"]}}
+# The manager also gets the background candidate tools (deep_agent adds them
+# from background.py), which build_manager_tools does not return.
+from cfd_langgraph.manager.background import build_background_candidate_tools
+sets["manager"] |= {f.__name__ for f in build_background_candidate_tools({"runnable": None}, probe, None)}
 every = set().union(*sets.values())
 
 prompts = {"manager": _build_manager_system_prompt(probe),
@@ -504,7 +512,9 @@ for attr in ("_build_case_runner_prompt", "_build_case_runner_system_prompt"):
         break
 
 for label, text in prompts.items():
-    mentioned = set(re.findall(r"\b((?:oed|foam|run)_[a-z][a-z0-9_]+)\b", text))
+    # A tool is named the way the prompts name one to call: name( ... ). A
+    # record field such as run_window shares the prefix but is never called.
+    mentioned = set(re.findall(r"\b((?:oed|foam|run)_[a-z][a-z0-9_]+)\(", text))
     ghosts = sorted(t for t in mentioned if t not in every)
     check(f"{label}: names no tool that does not exist", not ghosts, ghosts)
     if label != "manager":

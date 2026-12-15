@@ -3,8 +3,10 @@
 
 Mocks _llm_invoke and the comparator self-test machinery to exercise the
 state machine: OK / SUSPICIOUS / WRONG verdicts, per-method attempt caps
-(MAX_TEXT_ATTEMPTS=5, MAX_PYVISTA_ATTEMPTS=10) and the text->pyvista
-switchover. Does not run any real OpenFOAM case.
+(MAX_TEXT_ATTEMPTS, MAX_PYVISTA_ATTEMPTS -- 5 + 5 since 3b802aa), the
+text->pyvista switchover, pyvista-first routing of spatial metrics and the
+text reserve kept behind an explicit pyvista request (84f92ca). Does not run
+any real OpenFOAM case.
 """
 from __future__ import annotations
 
@@ -17,12 +19,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oed_extensions as oe  # type: ignore
 
 
-def _make_metric(preferred: str = "auto") -> dict:
+# A .dat aggregate carries its own coordinates, so the proposer's
+# preferred_method is honoured. A field file (<time>/wallShearStress) is
+# spatial and is always routed pyvista-first; scenario 7 covers that.
+NON_SPATIAL_SOURCE = "postProcessing/wallShearStress/0/wallShearStress.dat"
+TEXT_CAP = oe.MAX_TEXT_ATTEMPTS
+PV_CAP = oe.MAX_PYVISTA_ATTEMPTS
+
+
+def _make_metric(preferred: str = "auto",
+                 data_source: str = NON_SPATIAL_SOURCE) -> dict:
     return {
         "name": "x_reattach_error",
         "description": "synthetic",
         "direction": "min",
-        "data_source": "<time>/wallShearStress",
+        "data_source": data_source,
         "ref_column": "x_reattach",
         "computation_hint": "synthetic",
         "preferred_method": preferred,
@@ -44,7 +55,7 @@ def _restore(saved: dict) -> None:
 
 
 def run_scenario(*, preferred_method: str, verifier_seq: list, selftest_ok_seq: list,
-                 description: str) -> dict:
+                 description: str, data_source: str = NON_SPATIAL_SOURCE) -> dict:
     """Run author_and_selftest with mocked dependencies.
 
     verifier_seq: list of dicts (verdict payloads) consumed in order each time
@@ -101,7 +112,7 @@ def run_scenario(*, preferred_method: str, verifier_seq: list, selftest_ok_seq: 
     })
     try:
         result = oe.author_and_selftest(
-            _make_metric(preferred_method),
+            _make_metric(preferred_method, data_source),
             baseline_case_dir=cand_dir,
             out_dir=cand_dir,
             reference_path=cand_dir / "reference.csv",
@@ -174,32 +185,37 @@ def main() -> int:
     failures += not (r["result"].get("verifier_warning", "") != "" or True)
     print(f"  [INFO] verifier_warning={r['result'].get('verifier_warning','')!r}")
 
-    # 4) Per-method counts: text fails 5 times (selftest fail), then PyVista
-    # fails 10 times => total 15 attempts, switchover after 5 text.
+    # 4) Per-method counts: text fails TEXT_CAP times (selftest fail), then
+    # PyVista fails PV_CAP times; switchover after the text cap.
     r = run_scenario(
         preferred_method="text",
-        selftest_ok_seq=[False] * 15,
+        selftest_ok_seq=[False] * (TEXT_CAP + PV_CAP + 5),
         verifier_seq=[],
-        description="Text exhausts at 5, PyVista exhausts at 10 (total 15)",
+        description="Text exhausts its cap, then PyVista exhausts its cap",
     )
     methods = [a["method"] for a in r["log"]["attempts"]]
     n_text = sum(1 for m in methods if m == "text")
     n_pv = sum(1 for m in methods if m == "pyvista")
-    failures += not assert_eq(n_text, 5, "text attempts capped at 5")
-    failures += not assert_eq(n_pv, 10, "pyvista attempts capped at 10")
-    failures += not assert_eq(len(r["log"]["attempts"]), 15, "total 15 attempts")
+    failures += not assert_eq(methods[:TEXT_CAP], ["text"] * TEXT_CAP, "text runs first")
+    failures += not assert_eq(n_text, TEXT_CAP, f"text attempts capped at {TEXT_CAP}")
+    failures += not assert_eq(n_pv, PV_CAP, f"pyvista attempts capped at {PV_CAP}")
+    failures += not assert_eq(len(r["log"]["attempts"]), TEXT_CAP + PV_CAP,
+                               f"total {TEXT_CAP + PV_CAP} attempts")
     failures += not assert_eq(r["result"]["selftest_ok"], False, "all-fail returns selftest_ok=False")
 
-    # 5) preferred_method=pyvista skips text entirely.
+    # 5) preferred_method=pyvista leads with pyvista but keeps text in
+    # reserve (84f92ca: a pyvista-only budget abandoned metrics whose working
+    # comparator was a text parser).
     r = run_scenario(
         preferred_method="pyvista",
-        selftest_ok_seq=[False] * 10,
+        selftest_ok_seq=[False] * (TEXT_CAP + PV_CAP + 5),
         verifier_seq=[],
-        description="preferred_method=pyvista skips text",
+        description="preferred_method=pyvista leads with pyvista, text in reserve",
     )
     methods = [a["method"] for a in r["log"]["attempts"]]
-    failures += not assert_eq(all(m == "pyvista" for m in methods), True, "all attempts pyvista")
-    failures += not assert_eq(len(methods), 10, "pyvista cap honored = 10")
+    failures += not assert_eq(methods[:PV_CAP], ["pyvista"] * PV_CAP, "pyvista runs first")
+    failures += not assert_eq(methods[PV_CAP:], ["text"] * TEXT_CAP,
+                               "text reserve used after pyvista cap")
 
     # 6) Verifier WRONG also counts against the per-method cap. Text: 5
     # selftest-pass attempts, all WRONG -> should switch to PyVista.
@@ -214,8 +230,21 @@ def main() -> int:
     methods = [a["method"] for a in r["log"]["attempts"]]
     n_text = sum(1 for m in methods if m == "text")
     n_pv = sum(1 for m in methods if m == "pyvista")
-    failures += not assert_eq(n_text, 5, "5 WRONG text attempts capped at 5")
-    failures += not assert_eq(n_pv, 10, "pyvista runs 10 attempts after switchover")
+    failures += not assert_eq(n_text, TEXT_CAP, f"{TEXT_CAP} WRONG text attempts capped")
+    failures += not assert_eq(n_pv, PV_CAP, f"pyvista runs {PV_CAP} attempts after switchover")
+
+    # 7) A spatial metric (field file, no coordinates) goes pyvista-first even
+    # when the proposer asked for text; text stays as the fallback.
+    r = run_scenario(
+        preferred_method="text",
+        selftest_ok_seq=[False] * (TEXT_CAP + PV_CAP + 5),
+        verifier_seq=[],
+        description="spatial metric overrides 'text' -> pyvista first",
+        data_source="<time>/wallShearStress",
+    )
+    methods = [a["method"] for a in r["log"]["attempts"]]
+    failures += not assert_eq(methods[:PV_CAP], ["pyvista"] * PV_CAP, "pyvista runs first")
+    failures += not assert_eq(methods[PV_CAP:], ["text"] * TEXT_CAP, "text kept as fallback")
 
     print(f"\n{'='*40}\nTotal failures: {failures}")
     return 0 if failures == 0 else 1

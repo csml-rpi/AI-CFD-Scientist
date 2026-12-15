@@ -329,6 +329,10 @@ from cfd_langgraph.manager import build_manager  # noqa: E402
 with tempfile.TemporaryDirectory() as tmp:
     study = Path(tmp) / "study"
     study.mkdir()
+    # A case-runner is not started before a physics group has a converged mesh
+    # gate (subagents._no_converged_mesh_gate); give the study one.
+    (study / "mesh_gate" / "g1").mkdir(parents=True)
+    (study / "mesh_gate" / "g1" / "selected_mesh_spec.json").write_text(json.dumps({"converged": True}))
     os.environ["CFD_TOKEN_LOG_DIR"] = str(study)
     MANAGER_SCRIPT[:] = ["general-purpose", "case-runner"]
     try:

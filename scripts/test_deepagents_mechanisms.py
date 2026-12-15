@@ -1165,22 +1165,27 @@ def test_requirements_publish_what_passed_not_all_or_nothing() -> None:
         finally:
             ha.HypothesisAgent.generate_validated_requirement = original
 
+        # Since ed9d814 an unvalidated requirement is published with its verdict
+        # recorded, not excluded: the validator is too unreliable to drop work on.
         check("a partial failure still publishes", "error" not in result, detail=str(result)[:160])
-        check("only the passing requirements are published",
-              result.get("num_requirements") == 2, detail=str(result.get("num_requirements")))
+        check("every requirement is published",
+              result.get("num_requirements") == 3, detail=str(result.get("num_requirements")))
         published = json.loads((out / "requirements.json").read_text())
-        check("the failed one is excluded from the published file",
-              all(r["experiment_id"] != "exp_002" for r in published),
+        check("the published file keeps all three, in order",
+              [r["experiment_id"] for r in published] == ["exp_001", "exp_002", "exp_003"],
               detail=str([r["experiment_id"] for r in published]))
-        check("every published requirement is valid",
-              all(r["requirement_valid"] for r in published))
-        check("the exclusion is reported, not silent",
-              result.get("excluded_case_ids") == ["case_002"], detail=str(result.get("excluded_case_ids")))
+        check("each carries its honest verdict",
+              [r["requirement_valid"] for r in published] == [True, False, True],
+              detail=str([r.get("requirement_valid") for r in published]))
+        check("the unvalidated one is reported, not silent",
+              result.get("unvalidated_case_ids") == ["case_002"], detail=str(result.get("unvalidated_case_ids")))
         check("and the full set is kept for inspection", (out / "requirements_draft.json").is_file())
 
 
-def test_requirements_still_refuse_when_nothing_is_valid() -> None:
-    """Excluding a bad requirement is safe; publishing an empty set is not."""
+def test_requirements_publish_even_when_nothing_is_valid() -> None:
+    """With one approved hypothesis there is one requirement, so refusing when
+    none passed let a single unreliable verdict end the whole run (ed9d814).
+    It is published, flagged as unvalidated with the reason."""
     import tempfile as _tf
 
     from cfd_langgraph.config import get_settings
@@ -1208,8 +1213,13 @@ def test_requirements_still_refuse_when_nothing_is_valid() -> None:
         finally:
             ha.HypothesisAgent.generate_validated_requirement = original
 
-        check("all-invalid is still an error", "error" in result, detail=str(result)[:120])
-        check("and nothing runnable is published", not (out / "requirements.json").is_file())
+        check("all-invalid still publishes", "error" not in result, detail=str(result)[:120])
+        published = json.loads((out / "requirements.json").read_text())
+        check("and records it as not validated",
+              [r["requirement_valid"] for r in published] == [False], detail=str(published)[:120])
+        check("the manager is told which, and why",
+              result.get("unvalidated_case_ids") == ["case_001"] and bool(result.get("unvalidated_reason")),
+              detail=str(result)[:160])
 
 
 def test_oed_search_is_seeded_from_the_approved_hypotheses() -> None:
@@ -1450,7 +1460,7 @@ def main() -> int:
     test_promotion_does_not_require_an_interpretation_that_cannot_run()
     test_a_study_with_no_improvement_still_promotes_nothing()
     test_requirements_publish_what_passed_not_all_or_nothing()
-    test_requirements_still_refuse_when_nothing_is_valid()
+    test_requirements_publish_even_when_nothing_is_valid()
     test_prompt_cache_breakpoints_preserve_the_prompt_verbatim()
     test_cache_breakpoint_survives_bedrock_message_conversion()
     test_a_failed_comparator_does_not_invent_a_metric_value()

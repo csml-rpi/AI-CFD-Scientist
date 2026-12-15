@@ -49,7 +49,9 @@ _TOOLS_SPEC = """You have four tools. Call exactly one per turn.
 
   run_bash    {"tool": "run_bash", "args": {"cmd": "<command>", "cwd": "<absolute path inside the run directory>", "timeout": <seconds, optional>}}
       Run a shell command. The whole machine is read-only except your run
-      directory and a private /tmp. Simulation toolchains installed here (for
+      directory and a private /tmp. That /tmp is new and empty for every
+      command and gone when the command ends: anything a later command needs
+      goes in the run directory. Simulation toolchains installed here (for
       example OpenFOAM) are loaded for every command. Returns {rc, stdout,
       stderr, timeout, error_summary, time_left_s}; you see the last 6000
       characters of stdout and of stderr, so redirect long output to a file in

@@ -7,7 +7,7 @@ SearchArchive directly with a scripted sequence of synthetic scores across
 three fake families.
 
 Follows this repo's existing standalone-script test convention (see
-scripts/test_metric_setup.py) rather than pytest — run directly:
+scripts/test_mesh_refine.py) rather than pytest — run directly:
 
     python3 scripts/test_oed_search_archive.py
 """
@@ -1604,8 +1604,10 @@ def test_select_niche_can_actually_hand_over_an_elite() -> None:
     import json as _json
     from pathlib import Path as _P
     from collections import Counter
+    # runs/ is gitignored, so the real archive ships as a fixture: the fields
+    # SearchArchive reads from runs/closure_20260826_codex/.../history.json.
     hist = _json.loads(
-        _P("runs/closure_20260826_codex/open_ended_discovery/history.json").read_text()
+        (_P(__file__).resolve().parent / "fixtures" / "closure_20260826_codex_history.json").read_text()
     )
     a = SearchArchive()
     a.replay(hist, baseline_direction="min")

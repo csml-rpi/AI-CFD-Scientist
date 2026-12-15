@@ -100,6 +100,15 @@ def build(out_dir: Path):
     T._run_script = fake_run_script
     T._foamagent_env = lambda *a, **k: {}
     T._oed_candidate_timeout = lambda *a, **k: 0
+    # The unclean-finish diagnosis is an LLM call; stubbed so the test never
+    # needs live credentials. Each call is recorded on `ran` as "diagnosed:".
+    def fake_diagnose(candidate_path, *a, **k):
+        ran.append(f"diagnosed:{Path(candidate_path).name}")
+        return {"ok": True, "verdict": "extend", "model_is_complete": False,
+                "stopped_because": "killed", "cause": "stub", "work_completed": "",
+                "extra_seconds_needed": 600, "estimate_basis": "stub",
+                "repair_steps": [], "alters_graded_setup": False, "confidence": 1.0}
+    T._diagnose_unclean_finish = fake_diagnose
     built = T.build_manager_tools(get_settings(), out_dir)
     by_name = {f.__name__: f for group in ("manager_tools", "case_runner_tools",
                                            "oed_candidate_tools")
@@ -141,9 +150,20 @@ def test_replay_reuses_a_finished_candidate() -> None:
                {"status": "FAILED", "case_dir": ""})
         _write(disc / "cand_half_built" / "candidate_invocation.json",
                {"hypothesis": "h", "plan": "p", "variant_name": "half_built"})
-        run(topic="T", variant_name="half_built", hypothesis="h", plan="p")
-        check("a candidate that died mid-build is rebuilt, not reused",
-              ran == ["half_built"], detail=f"ran={ran}")
+        out3 = run(topic="T", variant_name="half_built", hypothesis="h", plan="p")
+        # Since ac858b3 an unfinished attempt under identical instructions is
+        # NOT restarted from zero (that threw away hours of work and dodged the
+        # extension limit); it is handed back with a diagnosis to act on. What
+        # must still hold: it is never passed off as a finished build.
+        check("a candidate that died mid-build is not restarted from zero",
+              "half_built" not in ran, detail=f"ran={ran}")
+        check("nor reported as a finished build",
+              out3.get("ok") is not True and out3.get("finished_cleanly") is False,
+              detail=str(out3)[:200])
+        check("it carries an unclean-finish diagnosis to act on",
+              ran == ["diagnosed:cand_half_built"]
+              and (out3.get("unclean_finish_diagnosis") or {}).get("verdict") == "extend",
+              detail=f"ran={ran} diag={out3.get('unclean_finish_diagnosis')}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
