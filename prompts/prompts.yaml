@@ -1278,6 +1278,14 @@ ComparatorVerifier:
     BASELINE CASE DIR: {baseline_case_dir}
     REFERENCE FILE: {reference_path}
 
+    SCOPE: the comparator scores ONE case, the one passed as --case (here
+    the baseline case dir above). When a study has several evaluation
+    cases, the framework runs the comparator once per case and averages
+    the per-case values itself. So if the description or hint speaks of a
+    mean, sum or check over many cases, that step is the framework's, not
+    the comparator's: judge the comparator's value against the metric on
+    this one case, and do not ask it to score other cases.
+
     COMPARATOR SOURCE:
     ```python
     {comparator_source}

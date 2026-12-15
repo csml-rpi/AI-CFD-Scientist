@@ -550,6 +550,15 @@ a reason in the case goes back to the manager with the error.
 5. hpc_fetch_results with what="light" for logs and postProcessing; "latest" when a local tool
    needs the final fields; "all" only when asked.
 
+What a job may run: OpenFOAM programs only, one per line, each optionally behind the MPI
+launcher and sent to a log file, e.g. `srun --mpi=pmix -n 480 pimpleFoam -parallel >
+log.pimpleFoam 2>&1` or `foamDictionary system/controlDict -entry endTime -set 0.4`. No shell
+commands (rm, cp, cd, python, scripts), no absolute paths, no .., ~ or $ in arguments; the
+job works only inside its own case folder. Change files locally before submitting, not on
+Perlmutter. The study also has a cap on jobs in total and on jobs queued or running at once:
+when hpc_submit_case refuses for that, wait for a running job with hpc_wait_for_job; it costs
+nothing while it waits.
+
 Report back: the job id, its nodes, time limit and node-hours used, its final state and exit
 code, what was fetched into which case folder, and any error in the solver log, plainly."""
 

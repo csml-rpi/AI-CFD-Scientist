@@ -38,9 +38,19 @@ from cfd_langgraph import file_ledger, foam_native
 from cfd_langgraph.foam_native.openfoam_env import resolve_openfoam_env  # noqa: F401
 from cfd_langgraph.solver_shelf import run_env as case_env
 
+from cfd_langgraph.credentials import CREDENTIAL_DIR_NAMES as _CRED_NAMES
+from cfd_langgraph.credentials import hide_credentials, masks as _credential_bwrap_masks
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 # Credential folders the agents' file tools never read (see _read_refusal).
-_CREDENTIAL_DIRS = tuple((Path.home() / d).resolve() for d in (".superfacility", ".ssh", ".aws"))
+_CREDENTIAL_DIRS = tuple((Path.home() / d).resolve() for d in _CRED_NAMES)
+
+
+def _credential_masks() -> List[str]:
+    """bwrap arguments covering each credential folder with an empty one, so a
+    model's script cannot read the NERSC key and reach Perlmutter around the
+    hpc_* tools and their limits."""
+    return _credential_bwrap_masks()
 
 # scripts/ isn't a proper package under src/cfd_langgraph — bootstrap it onto
 # sys.path the same way open_ended_discovery.py/oed_extensions.py already
@@ -127,6 +137,11 @@ def _is_protected_artifact(path: Path, rel_parts: tuple = ()) -> bool:
         if name.endswith(suffix) and name[: -len(suffix)] in _PROTECTED_ARTIFACT_NAMES:
             return True
     lowered_parts = {part.lower() for part in rel_parts}
+    # The Perlmutter job ledger holds what the study has spent against its
+    # node-hour cap and where each job's folder is; a script that rewrote it
+    # could lift the cap or point a job at another folder.
+    if [part.lower() for part in rel_parts[-2:]] == ["hpc", "jobs.json"]:
+        return True
     # The study's file ledger (file_ledger) is the framework's record of who
     # wrote what; no model script may rewrite it.
     return "checkpoints" in lowered_parts or "state" in lowered_parts or file_ledger.LEDGER_DIR in lowered_parts
@@ -276,6 +291,11 @@ _LIT_MAX_FAILED_FETCHES = int(os.getenv("CFD_SCIENTIST_LIT_MAX_ATTEMPTS") or 10)
 # agent, no compile — so a case that has not reached End in an hour is stuck
 # rather than slow.
 _OED_EVAL_CASE_TIMEOUT_S = 3600
+# ...or this many times the CPU time the case's own shipped run took, if
+# larger, and counted in CPU seconds, not wall clock (_eval_case_cpu_limit).
+_OED_EVAL_CPU_FACTOR = float(os.getenv("CFD_SCIENTIST_EVAL_CPU_FACTOR") or 4)
+# Wall-clock backstop, as a multiple of the CPU fence, for a run that hangs.
+_OED_EVAL_WALL_FACTOR = float(os.getenv("CFD_SCIENTIST_EVAL_WALL_FACTOR") or 3)
 
 # A baseline solve is the same order of work as one evaluation case — the
 # starter's own periodic-hill case reaches its end time in minutes — but it
@@ -2118,6 +2138,14 @@ def _foamagent_env(openfoam_path: str = "") -> Dict[str, str]:
     launching shell never sourced OpenFOAM.
     """
     env = case_env(openfoam_path)
+    # Math-library threads per job. Unset, numpy, torch and BLAS each start one
+    # thread per CPU, and ~45 AirfRANS candidates doing so on 128 cores is part
+    # of what left a concurrent closure study's solvers at 41% of a core
+    # (closure_codex_sol_high_20261130). A value already set wins.
+    threads = str(max(1, int(os.environ.get("CFD_SCIENTIST_THREADS_PER_JOB") or 4)))
+    for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                 "NUMEXPR_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        env.setdefault(name, threads)
     provider = (env.get("CFD_SCIENTIST_LLM_PROVIDER") or env.get("CFD_SCIEINTIST_LLM_PROVIDER") or "").strip().lower()
     model = (env.get("CFD_SCIENTIST_MODEL") or env.get("CFD_SCIENITST_MODEL") or "").strip()
     if provider:
@@ -2437,6 +2465,34 @@ def _reference_data_file(ref_files: List[Path]) -> Optional[Path]:
     return ref_files[0] if ref_files else None
 
 
+def _reference_for_case(ref_files: List[Path], case: Path) -> Optional[Path]:
+    """The declared reference that belongs to ``case``, else the study-wide one.
+
+    A multi-case study can keep each case's truth inside the case (for example
+    <case>/0/U_LES) and declare all of them. Handing every case the first one
+    scores every case against that one case's truth: measured on
+    closure_codex_sol_high_20261130, where all 32 cases were given CBFS/0/U_LES
+    and only CBFS scored. A file inside the case wins; then one under a
+    directory with the case's name (a candidate's copy of the case lives
+    elsewhere but keeps its name), when those all sit in one such directory.
+    """
+    data = [p for p in (ref_files or []) if p.suffix.lower() not in _CODE_REFERENCE_SUFFIXES]
+    case = Path(case)
+    inside = [p for p in data if case in p.parents]
+    if inside:
+        return inside[0]
+    owners = set()
+    named: List[Path] = []
+    for p in data:
+        parents = [d for d in p.parents if d.name == case.name]
+        if parents:
+            named.append(p)
+            owners.add(parents[0])
+    if named and len(owners) == 1:
+        return named[0]
+    return _reference_data_file(ref_files)
+
+
 def _force_history(case_dir: Path) -> Dict[float, List[float]]:
     """{iteration: [coefficients]} from a case's force-coefficient files
     (postProcessing/**/forceCoeffs*.dat or coefficient*.dat); empty if none."""
@@ -2574,7 +2630,49 @@ class _EvalProc:
         self.timed_out = timed_out
 
 
-def _run_one_evaluation_case(replica: Path, application: str, env: Dict[str, str]) -> _EvalProc:
+def _baseline_cpu_seconds(case_dir: Path) -> Optional[float]:
+    """CPU seconds the case's own shipped run took: the last ExecutionTime in
+    any log.* at its top level, the largest if there are several; None if it
+    ships no such log."""
+    import re as _re
+
+    best: Optional[float] = None
+    try:
+        logs = [p for p in Path(case_dir).iterdir() if p.is_file() and p.name.startswith("log.")]
+    except OSError:
+        return None
+    for log in logs:
+        try:
+            with open(log, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                fh.seek(max(0, fh.tell() - 8192))
+                tail = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        found = _re.findall(r"ExecutionTime = ([0-9.eE+-]+) s", tail)
+        if found:
+            try:
+                value = float(found[-1])
+            except ValueError:
+                continue
+            best = value if best is None else max(best, value)
+    return best
+
+
+def _eval_case_cpu_limit(case_dir: Path) -> int:
+    """CPU-second fence for one evaluation case: the flat fence, or
+    _OED_EVAL_CPU_FACTOR times what the case's own shipped run took, whichever
+    is larger. A flat hour is shorter than some declared cases need from
+    scratch: closure DUCT AR_10 ships a 2971 s run, and candidates' CBFS runs
+    took 1466-3378 s on an idle machine (closure_20260826_codex)."""
+    shipped = _baseline_cpu_seconds(case_dir)
+    if not shipped:
+        return _OED_EVAL_CASE_TIMEOUT_S
+    return int(max(_OED_EVAL_CASE_TIMEOUT_S, _OED_EVAL_CPU_FACTOR * shipped))
+
+
+def _run_one_evaluation_case(replica: Path, application: str, env: Dict[str, str],
+                             cpu_limit_s: Optional[int] = None) -> _EvalProc:
     """One evaluation-case solve, where a timeout is a result rather than a raise.
 
     A candidate whose closure is pathologically slow — fighting the linear
@@ -2584,26 +2682,61 @@ def _run_one_evaluation_case(replica: Path, application: str, env: Dict[str, str
     That is information about the candidate, and it belongs in its record; a
     raised TimeoutExpired instead ended the manager's whole step and threw away
     an hour of compile work.
-    """
-    try:
-        proc = subprocess.run(
-            ["bash", "-lc", f'cd "{replica}" && {application}'],
-            capture_output=True, text=True, timeout=_OED_EVAL_CASE_TIMEOUT_S, env=env,
-        )
-        return _EvalProc(proc.returncode, proc.stdout or "", proc.stderr or "")
-    except subprocess.TimeoutExpired as exc:
-        def _text(stream: Any) -> str:
-            if stream is None:
-                return ""
-            return stream.decode("utf-8", "replace") if isinstance(stream, bytes) else str(stream)
 
+    The fence is CPU time (RLIMIT_CPU), not wall clock, and the run first takes
+    a machine-wide slot (scheduling/machine_slots.py). A wall-clock fence
+    measures how busy the machine is as much as the model: on
+    closure_codex_sol_high_20261130 solvers got a median 41% of a core and
+    every long case hit the hour, so nothing was scored. A wall-clock backstop
+    at _OED_EVAL_WALL_FACTOR times the CPU fence still catches a run that hangs
+    without using CPU.
+    """
+    import signal
+
+    from cfd_langgraph.scheduling import machine_slots
+
+    limit = int(cpu_limit_s or _OED_EVAL_CASE_TIMEOUT_S)
+    wall = int(limit * _OED_EVAL_WALL_FACTOR)
+
+    def _text(stream: Any) -> str:
+        if stream is None:
+            return ""
+        return stream.decode("utf-8", "replace") if isinstance(stream, bytes) else str(stream)
+
+    with machine_slots.slot(1):
+        started = time.time()
+        try:
+            proc = subprocess.run(
+                # ulimit, not preexec_fn: these run from a thread pool, where
+                # preexec_fn can deadlock. SIGXCPU at the soft limit, SIGKILL a
+                # minute later; no core file. A candidate's compiled model runs
+                # inside the solver, so the credential folders are hidden.
+                hide_credentials(["bash", "-lc",
+                 f'ulimit -c 0; ulimit -S -t {limit} && ulimit -H -t {limit + 60} && '
+                 f'cd "{replica}" && exec {application}']),
+                capture_output=True, text=True, timeout=wall, env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            return _EvalProc(
+                124,
+                _text(exc.stdout),
+                _text(exc.stderr)
+                + f"\n[timeout] {application} ran {wall}s of wall clock on {replica.name} "
+                  f"without finishing (CPU fence {limit}s).",
+                timed_out=True,
+            )
+        elapsed = time.time() - started
+    rc = proc.returncode
+    if rc == -signal.SIGXCPU or (rc == -signal.SIGKILL and elapsed >= limit):
         return _EvalProc(
             124,
-            _text(exc.stdout),
-            _text(exc.stderr)
-            + f"\n[timeout] {application} exceeded {_OED_EVAL_CASE_TIMEOUT_S}s on {replica.name}.",
+            proc.stdout or "",
+            (proc.stderr or "")
+            + f"\n[timeout] {application} used its {limit}s of CPU on {replica.name} "
+              "without finishing.",
             timed_out=True,
         )
+    return _EvalProc(rc, proc.stdout or "", proc.stderr or "")
 
 
 def _openfoam_failure_reason(proc: Any) -> str:
@@ -5798,8 +5931,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         Only when the user's brief itself says not to check mesh independence:
         put that sentence of the brief, copied exactly, in
-        ``mesh_as_given_quote``. The starter case is then solved once on its own
-        mesh and that mesh is used for every case of the group, with no
+        ``mesh_as_given_quote``. The starter case's mesh is then checked with
+        checkMesh, not solved, and used for every case of the group, with no
         refinement; the study must report that mesh independence was not
         checked. A quote that is not in the brief is refused.
 
@@ -6496,12 +6629,24 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 f"quantities matter):\n{requirement_text}"
             )
 
+        # A mesh the user's brief fixes leaves no refinement question for a
+        # solve to answer, so its baseline is only checked with checkMesh. The
+        # study's own runs solve it, wherever the study runs them: solving it
+        # here ran a 5.3-million-cell case that only a cluster can run on this
+        # machine, and the gate refused every case (pitching_wing_rans_vs_iddes_20261214).
+        mesh_only = mesh_as_given and starter_seed is not None and not condition
+
         def _solved_earlier(case_dir: Path, parent: Optional[Path] = None) -> Optional[dict]:
             """A level a previous call of this gate already solved, reusable as
             is: a re-call continues the chain instead of re-solving it."""
             result = _read_json(case_dir / "run_result.json") or {}
             if not _run_succeeded(result):
                 return None
+            if bool(result.get("mesh_only")) != (mesh_only and parent is None):
+                return None
+            if result.get("mesh_only"):
+                print(f"[mesh-gate] reusing {case_dir.name}, mesh checked by an earlier call", flush=True)
+                return result
             # Only a transient level needs its statistics and time averages to be
             # compared. Requiring monitored histories of every level meant a
             # steady case without any was never reused: each call wrote and
@@ -6551,6 +6696,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # varies only the mesh from here.
                 base_case_seed_dir=starter_seed,
                 seed_only=starter_seed is not None and not condition,
+                mesh_only=mesh_only,
             ),
         )
 
@@ -6623,6 +6769,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "which this gate cannot refine."
                 if shipped_mesh else
                 f"The user's brief asks for the mesh to be used as given: \"{mesh_as_given_quote.strip()}\""
+                + (" The mesh passed checkMesh (log.checkMesh in the baseline folder); the gate did not "
+                   "solve the case, so this group's first run is also the first solve of it."
+                   if (baseline_result or {}).get("mesh_only") else "")
             )
             spec = {
                 "physics_group": physics_group,
@@ -6632,6 +6781,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "converged": True,
                 "mesh_prescribed": True,
                 **({"mesh_as_given_by_user": True} if mesh_as_given and not shipped_mesh else {}),
+                **({"baseline_solved": False, "mesh_checked_only": True}
+                   if (baseline_result or {}).get("mesh_only") else {}),
                 "levels": [str(baseline_dir)],
                 "metrics_used": [str(m["name"]) for m in metric_specs if m.get("name")],
                 "seed_fingerprint": seed_print,
@@ -8035,6 +8186,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                "--ro-bind", "/", "/", "--tmpfs", "/tmp",
                "--bind", str(out_dir), str(out_dir),
                *[arg for p in protected for arg in ("--ro-bind", str(p), str(p))],
+               *_credential_masks(),
                "--proc", "/proc", "--dev", "/dev",
                "--chdir", str(out_dir), sys.executable, str(script_path), *argv]
         skip = tuple(file_ledger.running_under(out_dir))
@@ -8114,6 +8266,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                "--ro-bind", "/", "/", "--tmpfs", "/tmp",
                "--bind", str(out_dir), str(out_dir),
                *[arg for p in protected for arg in ("--ro-bind", str(p), str(p))],
+               *_credential_masks(),
                "--proc", "/proc", "--dev", "/dev",
                "--chdir", str(out_dir), sys.executable, "-m", "cfd_langgraph.nn_coupling", *argv]
         returncode, out, err, timed_out = foam_native.loop.run_script(cmd, out_dir, env, timeout_s)
@@ -9094,13 +9247,28 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     direction = "min"
                     values: List[float] = []
                     mv = {}
+                    # Each case is scored at its own final time. The specs
+                    # carry one baseline_final_time, the baseline case's, and
+                    # pinning every case to it fails every case that ends
+                    # elsewhere: measured on closure_codex_sol_high_20261130,
+                    # where the baseline case ends at 20000 and CBFS (30000),
+                    # PH_Breuer (10000) and five duct cases (334 to 5125)
+                    # scored nan, so setup refused the baseline.
+                    final_time_per_case: Dict[str, float] = {}
                     for index, case in enumerate(scored_baseline_cases):
+                        case_time: Optional[float] = None
+                        if not surrogate and len(scored_baseline_cases) > 1:
+                            from cfd_langgraph.mesh_assessment import latest_time as _latest_time
+                            case_time = _latest_time(case) or None
+                            if case_time is not None:
+                                final_time_per_case[case.name] = case_time
                         mv_one = _oedx.compute_metric_vector(
                             case_dir=case,
                             bound_comparators=bound,
-                            reference_file=(_reference_data_file(ref_files) if ref_files else baseline_path),
+                            reference_file=(_reference_for_case(ref_files, case) if ref_files else baseline_path),
                             metric_specs=specs,
                             scorer_view=validation.get("scorer_view"),
+                            baseline_final_time=case_time,
                         )
                         if index == 0:
                             mv = mv_one
@@ -9143,6 +9311,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                         else:
                             result["baseline_score"] = sum(values) / len(values)
                             result["baseline_per_case"] = per_case_baseline
+                            result["baseline_final_time_per_case"] = final_time_per_case or None
                             result["baseline_cases_scored"] = len(values)
                             mv = {**mv, "metrics": {**(mv.get("metrics") or {}),
                                                     **_mean_metrics(baseline_case_metrics)}}
@@ -9182,6 +9351,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             # number is one case or the mean of many.
             "evaluation_cases_scored": result.get("baseline_cases_scored"),
             "per_case": result.get("baseline_per_case"),
+            # The time each case was scored at; oed_score_candidate scores a
+            # candidate's run of that case at the same time.
+            "final_time_per_case": result.get("baseline_final_time_per_case"),
             "metric": result.get("primary_metric", ""),
             "value": result["baseline_score"],
             "direction": result["baseline_direction"],
@@ -11768,7 +11940,10 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # Must sit ABOVE the fence the agent was told about, or the
                 # agent plans against one deadline and dies at another. Headroom
                 # is for the tail of a solver launch already in flight.
-                timeout=max(10800, granted_timeout + 1800),
+                # Three times the fence: code_mod_agentic.py gives back time
+                # its solver runs spent queued for a machine slot, up to twice
+                # the fence, so this backstop must clear fence + 2x fence.
+                timeout=max(10800, 3 * granted_timeout + 1800),
                 env=_foamagent_env(settings.openfoam_path),
             )
 
@@ -12353,14 +12528,16 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                         "ok": False,
                         "solved_time": None,
                         "error": (
-                            f"not attempted: {already} earlier case(s) exceeded the "
-                            f"{_OED_EVAL_CASE_TIMEOUT_S}s solver fence, so this model is "
-                            "too slow to evaluate on the full set."
+                            f"not attempted: {already} earlier case(s) used up their "
+                            "solver fence (CPU time, scaled from each case's own shipped "
+                            "run), so this model is too slow to evaluate on the full set."
                         ),
                     }
             from cfd_langgraph.openfoam_version import get_profile, run_command
 
             application = _case_application(replica) or run_command(get_profile(), "simpleFoam")
+            # Read before the run: the replica still holds the case's shipped logs.
+            cpu_limit = _eval_case_cpu_limit(replica)
             proc = coordinator.run_case(
                 # ONE group for every evaluation case in the study, not one
                 # per case. The coordinator calibrates each new group
@@ -12369,7 +12546,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # how wide the pool above is.
                 "oed_evaluation",
                 lambda: _run_one_evaluation_case(
-                    replica, application, _foamagent_env(settings.openfoam_path)
+                    replica, application, _foamagent_env(settings.openfoam_path),
+                    cpu_limit_s=cpu_limit,
                 ),
             )
             if getattr(proc, "timed_out", False):
@@ -13356,11 +13534,17 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 baseline_metric = str(baseline.get("metric", ""))
                 values: List[float] = []
                 case_metrics: List[Dict[str, Any]] = []
+                final_time_per_case = baseline.get("final_time_per_case") or {}
                 for path in scored_paths:
+                    # A case is scored at the time its own baseline ended (see
+                    # oed_setup_search), unless the caller chose a time.
+                    case_time = score_at_time
+                    if case_time is None and multi_case:
+                        case_time = final_time_per_case.get(path.name)
                     mv_one = _oedx.compute_metric_vector(
                         case_dir=scoring_dir_for.get(path, path),
                         bound_comparators=bound,
-                        reference_file=(_reference_data_file(ref_files) if ref_files else candidate_path),
+                        reference_file=(_reference_for_case(ref_files, path) if ref_files else candidate_path),
                         # During a validation-split search the scorer's full
                         # output names every stand-in's error, so it is kept
                         # where no candidate can read it.
@@ -13373,7 +13557,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                         # None keeps the per-spec baseline_final_time that has
                         # always applied; a value overrides it for this call
                         # only, and is never written back to the specs.
-                        baseline_final_time=score_at_time,
+                        baseline_final_time=case_time,
                     )
                     if path == scored_paths[0]:
                         mv = mv_one
@@ -13840,10 +14024,14 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         time_limit: the job's wall-clock limit (HH:MM:SS). The study is charged
           up to nodes x time_limit, so ask for what the run needs plus margin.
         ntasks: MPI ranks (default every core of the nodes asked for).
-        commands: bash lines run inside the case folder on the compute node.
-          Default: ./Allrun when the case has one, else its controlDict
-          application, decomposed into ntasks and run with srun when ntasks > 1.
-          Parallel runs use `srun -n <ntasks> <solver> -parallel`.
+        commands: lines run inside the case folder on the compute node, one
+          OpenFOAM program per line, optionally behind the MPI launcher and
+          sent to a log file (`srun --mpi=pmix -n 480 pimpleFoam -parallel >
+          log.pimpleFoam 2>&1`, `foamDictionary system/controlDict -entry
+          endTime -set 0.4`). No shell commands, absolute paths, .., ~ or $.
+          Default: the Allrun's lines when the case has one (checked the same
+          way), else its controlDict application, decomposed into ntasks and
+          run in parallel when ntasks > 1.
         label: a short name for the job.
         decomposed: true to send the case's processor* folders too (split here
           into exactly ntasks parts), so the job skips a long serial decomposePar.
