@@ -10,6 +10,7 @@ import re
 import shutil
 import tempfile
 import subprocess
+import contextvars
 import time
 from concurrent.futures import ThreadPoolExecutor
 import sys
@@ -27,6 +28,7 @@ from cfd_langgraph.hypothesis_pipeline import run_propose_critique_rank
 from cfd_langgraph.knowledge_bundle import KnowledgeBundle
 from cfd_langgraph.model_requirements import model_requirements_block
 from cfd_langgraph.llm.factory import create_langchain_llm
+from cfd_langgraph.llm import agent_models as _agent_models
 from cfd_langgraph.scheduling import CaseCoordinator
 from cfd_langgraph.starter_cases import (
     match_reference_to_case,
@@ -98,6 +100,9 @@ _PROTECTED_ARTIFACT_NAMES = frozenset({
     "run_result.json",
     "search_config.json",
     "selected_mesh_spec.json",
+    # Which solvers this study downloaded, added and built itself, their check
+    # results, and which case ran with which build (cfd_langgraph.shelf_agent).
+    "shelf_record.json",
     "state.json",
 })
 
@@ -3670,6 +3675,28 @@ def _starter_case_context(
                 + ", ".join(solvers)
                 + ". Do not clone or compile a different solver."
             )
+        # A third-party solver the agent added to the shelf is there now. Told
+        # only the brief, which said impesFoam "is not installed", the
+        # hypothesis review rejected the study twice for a solver it could not
+        # run (agent_solver_live run_20261206_2158).
+        if profile.get("ok"):
+            from cfd_langgraph import shelf_agent
+
+            added: Dict[str, Dict[str, Any]] = {}
+            for case_dir in case_dirs:
+                for found in shelf_agent.solvers_for_case(Path(case_dir), profile):
+                    added.setdefault(str(found.get("name")), found)
+            for name, found in added.items():
+                programs = ", ".join((found.get("provides") or {}).get("applications") or []) or name
+                origin = ("a solver the AI system wrote for it from memory and its knowledge of CFD and "
+                          "OpenFOAM, because GitHub could not be reached, then built and tested; not a "
+                          "published code" if found.get("repo") == shelf_agent.WRITTEN_REPO else
+                          "a third-party solver the agent downloaded, built and tested for it")
+                lines.append(
+                    f"  {programs}: not part of {profile['label']}; from {name}, {origin} "
+                    f"({shelf_agent.LABEL}). Every case that "
+                    "names it runs with it as it is: it is available now, even where the brief, written "
+                    "before it was added, says it is not installed.")
     elif base_cases.declared:
         lines.append(f"  base case: {base_cases.declared}")
     for key in ("Re", "nu", "Ub", "dimension"):
@@ -4194,7 +4221,12 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         forced_max_concurrency=settings.max_parallel_cases,
     )
     bundle = KnowledgeBundle(settings.knowledge_bundle_dir)
-    foam_llm = create_langchain_llm(model=settings.model, temperature=0.0)
+    # The model the tools hand to the case writer and their other helpers,
+    # called as foam_llm(): chosen for the tool that asks, so a
+    # CFD_SCIENTIST_AGENT_MODELS entry for one tool applies to that tool.
+    # Built at first use, through this module's create_langchain_llm.
+    foam_llm = _agent_models.per_agent(
+        lambda: create_langchain_llm(model=settings.model, temperature=0.0))
     state_lock = threading.Lock()
 
     def _now() -> str:
@@ -4485,7 +4517,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         try:
             solver = foam_native.loop._read_solver_from_control_dict(Path(seed)) or ""
             items = review.condition_changes(
-                foam_llm, foamfiles_xml=foam_native.loop._case_files_xml(Path(seed), given=set()),
+                foam_llm(), foamfiles_xml=foam_native.loop._case_files_xml(Path(seed), given=set()),
                 user_requirement=text, solver_notes=rag.shelf_usage_notes(text, solver))
         except Exception as exc:  # noqa: BLE001 -- unanswered, the gate checks the starter as before
             print(f"[mesh-gate] {physics_group}: the requirement's condition could not be compared "
@@ -5048,11 +5080,22 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         into <out_dir>/starter_translated/. Recorded per case in
         starter_understanding.json under translated_cases, which
         resolve_starter_base_cases reads, so later steps use the copy. Done
-        once per case and installation."""
+        once per case and installation. One at a time per study: two mesh
+        gates that try a starter case again must not port it into the same
+        folder at once."""
         if mode not in (None, "", "solver"):
             return {}
-        from cfd_langgraph.case_translation import translated_path
+        import fcntl
+
+        with open(out_dir / ".starter_align.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return _align_starter_cases_locked()
+
+    def _align_starter_cases_locked() -> Dict[str, Any]:
+        from cfd_langgraph import shelf_agent
+        from cfd_langgraph.case_translation import missing_programs, translated_path
         from cfd_langgraph.openfoam_version import get_profile
+        from cfd_langgraph.solver_shelf import run_env
 
         su_path = out_dir / "starter_understanding.json"
         su = _read_json(su_path) or {}
@@ -5065,9 +5108,20 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         for case in cases.dirs:
             key = str(case.resolve())
-            if (record.get(key) or {}).get("version") == profile.get("label"):
+            prior = record.get(key) or {}
+            if prior.get("version") == profile.get("label"):
                 continue
             runtime = own_runtime(case, profile)
+            if not runtime and prior.get("status") == "needs_solver" and shelf_agent.enabled():
+                # Still missing in the copy it was ported to (or in the case):
+                # not tried again (no agent, no run) until the shelf has it.
+                ported = Path(str(prior.get("path") or ""))
+                look = ported if (ported / "system" / "controlDict").is_file() else case
+                still = missing_programs(look, run_env(settings.openfoam_path, look), profile, built_from=case)
+                still.pop("unreadable", None)            # the port writes such a list out
+                if still:
+                    record[key] = {**prior, "needs_solver": still}
+                    continue
             if runtime:
                 # It runs on its solver's own OpenFOAM, inside that solver's
                 # wrapper, as shipped.
@@ -5092,14 +5146,79 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "changes": str(doc.get("changes", ""))[:3000],
                 "problems": (doc.get("check") or doc.get("initial_check") or {}).get("problems", []),
             }
+            if record[key]["status"] == "needs_solver":
+                # No version: tried again on the next reading, or by the mesh
+                # gate, once the solver shelf has the program.
+                record[key].pop("version", None)
+                record[key]["needs_solver"] = doc.get("needs_solver") or {}
             print(f"  [starter] {case.name}: {record[key]['status']}", flush=True)
         su = _read_json(su_path) or su
         su["translated_cases"] = record
         _write_json(su_path, su)
         return {
-            Path(k).name: {kk: v.get(kk) for kk in ("status", "path", "problems")}
+            Path(k).name: {kk: v.get(kk) for kk in ("status", "path", "problems", "needs_solver") if kk in v}
             for k, v in record.items()
         }
+
+    def _needs_solver_text(missing: Dict[str, Any], case_name: str) -> str:
+        names = ", ".join((missing.get("programs") or []) + (missing.get("libraries") or [])) or "a program"
+        return (f"The starter case {case_name} runs {names}, which this installation does not have and no "
+                "validated solver on the shelf provides. Add it with shelf_search, shelf_fetch, shelf_add and "
+                "shelf_install (built and tested in the sandbox; nothing else may build it), then call "
+                "read_starter_folder again with the same folder, or the mesh gate: the starter case is "
+                "tried again then. If GitHub cannot be reached (the shelf tools say so after three tries), "
+                f"write a solver that provides {names} instead, from memory and your knowledge of CFD and "
+                "OpenFOAM, and add it with shelf_write, shelf_add and shelf_install in the same way.")
+
+    def _waiting_for_solver(aligned: Dict[str, Any]) -> Dict[str, Any]:
+        """What read_starter_folder adds when a starter case needs a program
+        nobody has: the cases and a next step that says how to get it."""
+        waiting = {name: v.get("needs_solver") or {} for name, v in (aligned or {}).items()
+                   if v.get("status") == "needs_solver"}
+        if not waiting:
+            return {}
+        return {"needs_solver": waiting,
+                "next_step": " ".join(_needs_solver_text(m, n) for n, m in waiting.items())}
+
+    def _starter_needs_solver(seed: Optional[Path]) -> tuple:
+        """("why not", retried) for a mesh gate about to copy ``seed``: a
+        starter case recorded as needing a program nobody had is tried again
+        first, since the shelf may have it now; ("", ...) once it runs."""
+        from cfd_langgraph import shelf_agent
+
+        if seed is None or not shelf_agent.enabled():
+            return "", False
+        su_path = out_dir / "starter_understanding.json"
+        key = str(Path(seed).resolve())
+
+        def rec() -> Dict[str, Any]:
+            return ((_read_json(su_path) or {}).get("translated_cases") or {}).get(key) or {}
+
+        if not rec() and not Path(key).is_relative_to(out_dir.resolve()):
+            # A starter case the alignment did not take (not in
+            # base_case_path) is not copied while it names a program nobody
+            # has, or loads libraries this check cannot read.
+            from cfd_langgraph.case_translation import missing_programs
+            from cfd_langgraph.openfoam_version import get_profile
+            from cfd_langgraph.solver_shelf import own_runtime, run_env
+
+            profile = get_profile(settings.openfoam_path)
+            if own_runtime(Path(key), profile):
+                return "", False                 # runs on its solver's own OpenFOAM (DAFoam)
+            missing = missing_programs(Path(key), run_env(settings.openfoam_path, Path(key)), profile)
+            if missing.get("programs") or missing.get("libraries"):
+                return _needs_solver_text(missing, Path(key).name), False
+            if missing.get("unreadable"):
+                return (f"The starter case {Path(key).name} loads {missing['unreadable'][0]}, which cannot be "
+                        "checked; write its libraries out in libs (...) in a copy, or use another starter case."), False
+            return "", False
+        if rec().get("status") != "needs_solver":
+            return "", False
+        _align_starter_cases(None)
+        now = rec()
+        if now.get("status") != "needs_solver":
+            return "", True
+        return _needs_solver_text(now.get("needs_solver") or {}, Path(seed).name), True
 
     def read_starter_folder(starter_dir: str, topic: str = "") -> dict:
         """Characterize a starter case folder — geometry/BC/solver setup,
@@ -5170,6 +5289,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                         "rather than re-reading the starter. Pass a different starter_dir to "
                         "characterise another folder."
                     ),
+                    **_waiting_for_solver(aligned),
                 }
 
         proc = _run_script(
@@ -5189,6 +5309,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             "path": str(out_path),
             "flow_parameters": (result.get("flow_parameters") or {}) if isinstance(result, dict) else {},
             "stderr_tail": proc.stderr[-1000:] if proc.returncode != 0 else "",
+            **_waiting_for_solver(aligned),
         }
 
     def fetch_literature(topic: str, limit: int = 20) -> dict:
@@ -5233,7 +5354,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         # Search on a short query distilled from the research question; the
         # checkpoint still records the full topic.
-        query, broader = _literature_query(topic, foam_llm)
+        query, broader = _literature_query(topic, foam_llm())
         attempts: List[Dict[str, Any]] = []
         proc = None
         paper_count = 0
@@ -5848,10 +5969,14 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
         if jobs:
             with ThreadPoolExecutor(max_workers=min(8, len(studies))) as pool:
+                # Each study is written in a copy of this tool's context, so its
+                # model calls are filed under this tool, not the manager.
                 # Ordered by case_id afterwards, not by completion: case_001..N
                 # must stay stable, because run_mesh_gate matches
                 # user_requirement_text byte for byte.
-                out = sorted((e for group in pool.map(_one_study, studies.values()) for e in group),
+                futures = [pool.submit(contextvars.copy_context().run, _one_study, study_jobs)
+                           for study_jobs in studies.values()]
+                out = sorted((e for future in futures for e in future.result()),
                              key=lambda r: r["case_id"])
         print(
             f"  [requirements] {len(out)} generated in {time.monotonic() - started_all:.0f}s",
@@ -5983,6 +6108,14 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         seed, why_no_seed = _gate_seed(_starter_base_cases(), starter_case)
         if why_no_seed:
             return {"error": why_no_seed, "physics_group": physics_group}
+        waiting, retried = _starter_needs_solver(seed)
+        if waiting:
+            return {"error": waiting, "physics_group": physics_group}
+        if retried:
+            # Tried again and now runs: a ported copy, if one was made, is the seed.
+            seed, why_no_seed = _gate_seed(_starter_base_cases(), starter_case)
+            if why_no_seed:
+                return {"error": why_no_seed, "physics_group": physics_group}
         # Known before the lock, so groups at different conditions of one
         # starter case are not made to wait for each other. A group already
         # converged returns its selection without being asked again.
@@ -6092,7 +6225,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                         False, reason=f"from rest, as for {selected_name}; re-selected {child} from the "
                                       "recorded reviews")
                     mesh_assessment.make_start_case(new_level, start_case, decision,
-                                                    env=case_env(settings.openfoam_path))
+                                                    env=case_env(settings.openfoam_path, new_level))
                     existing_spec.update({
                         "selected_level": str(new_level), "start_case": str(start_case),
                         "start_decision": asdict(decision), "baseline_case": str(new_level),
@@ -6170,7 +6303,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         # Caller-supplied metrics win; otherwise read the study rather than
         # falling back to a fixed list that has nothing to do with it.
         requested = [str(m).strip() for m in (metrics or []) if str(m).strip()]
-        metric_specs = _study_metrics(out_dir, foam_llm)
+        metric_specs = _study_metrics(out_dir, foam_llm())
         if requested:
             by_name = {str(m.get("name")): m for m in metric_specs if m.get("name")}
             metric_specs = [by_name.get(n, {"name": n}) for n in requested]
@@ -6699,7 +6832,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         baseline_result = _solved_earlier(baseline_dir) or coordinator.run_case(
             f"meshgate::{physics_group}",
             lambda: foam_native.run_foam_case(
-                foam_llm, baseline_dir, baseline_requirement, openfoam_path=settings.openfoam_path,
+                foam_llm(), baseline_dir, baseline_requirement, openfoam_path=settings.openfoam_path,
                 functions_seed_case_dir=starter_seed,
                 prepare=mesh_assessment.ensure_time_averaging,
                 # At the starter's own condition the gate's baseline level is
@@ -6981,13 +7114,13 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     # The next level copies this one's files, so it starts once
                     # this mesh is written and this one solves once it has copied.
                     if k + 1 < len(ranks):
-                        futures[names[k + 1]] = pool.submit(_level, k + 1)
+                        futures[names[k + 1]] = pool.submit(contextvars.copy_context().run, _level, k + 1)
                         meshed[k + 1].wait(1800)
                     meshed[k].set()
 
                 try:
                     result = foam_native.refine_mesh_from_parent(
-                        foam_llm, case, parent, instruction,
+                        foam_llm(), case, parent, instruction,
                         case_solver=case_solver, openfoam_path=settings.openfoam_path,
                         mesh_review=lambda child: mesh_assessment.review_refinement(
                             llm, parent=parent, child=child, instruction=instruction),
@@ -7000,7 +7133,10 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     meshed[k].set()
                     reviewed[k].set()
 
-            futures[names[0]] = pool.submit(_level, 0)
+            # Each level runs in a copy of this tool's context, so its model
+            # calls are this tool's: chosen for it (CFD_SCIENTIST_AGENT_MODELS)
+            # and filed under it in the token log, not under the manager.
+            futures[names[0]] = pool.submit(contextvars.copy_context().run, _level, 0)
             meshed[-1].wait(3600)
             pool.shutdown(wait=False)
             return futures
@@ -7078,7 +7214,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             ref_result = _solved_earlier(ref_dir, parent) or coordinator.run_case(
                 f"meshgate::{physics_group}",
                 lambda: foam_native.refine_mesh_from_parent(
-                    foam_llm, ref_dir, parent, refine_instruction,
+                    foam_llm(), ref_dir, parent, refine_instruction,
                     case_solver=case_solver, openfoam_path=settings.openfoam_path,
                     mesh_review=lambda child: mesh_assessment.review_refinement(
                         llm, parent=parent, child=child, instruction=refine_instruction),
@@ -7287,7 +7423,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             the selected level (mesh_assessment.decide_start), and the
             baseline run under that same protocol. From rest needs no new run:
             the selected level already is one."""
-            env = case_env(settings.openfoam_path)
+            env = case_env(settings.openfoam_path, level)
             images = rendered.get(level.name) or []
             if not images:
                 try:
@@ -7315,7 +7451,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 result = coordinator.run_case(
                     f"meshgate::{physics_group}",
                     lambda: foam_native.run_foam_case(
-                        foam_llm, run_dir, requirement_text, openfoam_path=settings.openfoam_path,
+                        foam_llm(), run_dir, requirement_text, openfoam_path=settings.openfoam_path,
                         base_case_seed_dir=start_case, seed_only=True,
                     ),
                 )
@@ -7593,6 +7729,14 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 if isinstance(analysis, dict):
                     analysis["included_despite_verdict"] = included
                     _write_json(analysis_path, analysis)
+            # Cases that ran with a solver the agent added say so, first, where
+            # every reader of the analysis (and the paper) sees it.
+            from cfd_langgraph.shelf_agent import provenance
+
+            added = provenance(out_dir)
+            analysis = _read_json(analysis_path)
+            if added and isinstance(analysis, dict):
+                _write_json(analysis_path, {"agent_added_solvers": added, **analysis})
             _write_checkpoint("analysis_done", {"path": str(analysis_path), "case_ids": clean_ids,
                                                 **({"included_despite_verdict": included} if included else {})})
             _update_study_state(current_stage="analysis")
@@ -8854,7 +8998,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         # three artifact kinds it removes has to go before a run, not after.
         foam_native.loop._clean_stale_run_artifacts(target)
 
-        env = case_env(settings.openfoam_path)
+        env = case_env(settings.openfoam_path, target)
         started = time.monotonic()
         returncode, out, err, timed_out = foam_native.loop.run_script(
             ["./Allrun"], target, env, _OED_BASELINE_RUN_TIMEOUT_S)
@@ -10039,7 +10183,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # per manager retry and can only come back empty.
                 raw_candidates = []
             else:
-                batch = structured_output(foam_llm, _OEDCandidateBatch).invoke(prompt)
+                batch = structured_output(foam_llm(), _OEDCandidateBatch).invoke(prompt)
                 raw_candidates = [c.model_dump() for c in batch.candidates]
         except Exception as exc:
             # A malformed structured-output response is a transient proposer
@@ -10204,7 +10348,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 # Exact-keyed coefficient experiments are already settled above;
                 # everything else needs a reading of what the proposal actually
                 # does, which is a judgement, not a string comparison.
-                repeats = _llm_duplicate_of(candidate, history, foam_llm)
+                repeats = _llm_duplicate_of(candidate, history, foam_llm())
             if repeats:
                 duplicates_skipped.append(
                     f"{str(candidate.get('hypothesis') or '')[:100]} (repeats {repeats})"
@@ -10937,7 +11081,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
     def foam_parse_requirement(requirement_text: str) -> dict:
         """FoamAgent Stage 1: natural-language requirement -> {case_name,
         case_domain, case_category, case_solver}."""
-        return foam_native.parser.parse_requirement(foam_llm, requirement_text)
+        return foam_native.parser.parse_requirement(foam_llm(), requirement_text)
 
     def foam_retrieve_references(requirement_text: str, case_solver: str, case_domain: str = "", case_category: str = "") -> dict:
         """FoamAgent Stage 2: RAG retrieval over OpenFOAM tutorials (with the
@@ -10946,7 +11090,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
     def foam_decompose_subtasks(requirement_text: str, dir_structure: str = "") -> dict:
         """FoamAgent Stage 3: requirement -> list of {file_name, folder_name} subtasks."""
-        return {"subtasks": foam_native.decomposer.decompose_subtasks(foam_llm, requirement_text, dir_structure)}
+        return {"subtasks": foam_native.decomposer.decompose_subtasks(foam_llm(), requirement_text, dir_structure)}
 
     def foam_write_case_file(
         case_id: str, file_name: str, folder_name: str, requirement_text: str,
@@ -10964,7 +11108,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         if path_error:
             return {"error": path_error}
         content = foam_native.writer.write_file_initial(
-            foam_llm, file_name=file_name, folder_name=folder_name, user_requirement=requirement_text,
+            foam_llm(), file_name=file_name, folder_name=folder_name, user_requirement=requirement_text,
             tutorial_reference=tutorial_reference, written_files_ctx="", case_solver=case_solver,
         )
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -10983,7 +11127,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         # ranks. Built bare, this tool left out every one of those.
         solver = foam_native.loop._read_solver_from_control_dict(case_dir) or case_solver
         command_text = foam_native.allrun.generate_allrun_commands(
-            foam_llm, dir_structure=dir_structure, case_info={"case_solver": solver},
+            foam_llm(), dir_structure=dir_structure, case_info={"case_solver": solver},
             allrun_reference=allrun_reference, mesh_type=mesh_type,
         )
         allrun_path = case_dir / "Allrun"
@@ -11003,7 +11147,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         if path_error:
             return {"error": path_error}
         analysis = foam_native.review.review_errors(
-            foam_llm, tutorial_reference="", foamfiles_xml="",
+            foam_llm(), tutorial_reference="", foamfiles_xml="",
             error_logs=foam_native.loop.collect_error_logs(case_dir), user_requirement=requirement_text,
         )
         return {"analysis": analysis}
@@ -11114,7 +11258,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 return {"case_id": case_id, "error": "post_only: this case has no Allrun.post. Redo its "
                         "post-processing with a script in the study folder run by run_python."}
             post = foam_native.loop.run_post_with_repairs(
-                foam_llm, post_case, _canonical_requirement(case_id)[0], case_env(settings.openfoam_path), 3600)
+                foam_llm, post_case, _canonical_requirement(case_id)[0],
+                case_env(settings.openfoam_path, post_case), 3600)
+                foam_llm(), post_case, _canonical_requirement(case_id)[0], case_env(settings.openfoam_path), 3600)
             post_record["post_processing"] = {**post, "post_only": True}
             # The record keeps the time the run ended: what was changed after
             # that is carried into the next run (_edited_since_run), and an
@@ -11541,7 +11687,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         result = coordinator.run_case(
             physics_group,
             lambda: foam_native.run_foam_case(
-                foam_llm, case_dir, writer_requirement, mesh_type=mesh_type, max_loop=max_loop,
+                foam_llm(), case_dir, writer_requirement, mesh_type=mesh_type, max_loop=max_loop,
                 given_files=given, carried_files=carried,
                 max_time_limit_s=int(min(max(float(time_limit_hours or 6.0), 0.25), 72.0) * 3600),
                 openfoam_path=settings.openfoam_path,
@@ -14149,31 +14295,149 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         ``topic`` come first.
 
         A solver with usable=true is built and has passed every validation
-        check: its programs are already on every case's PATH, its tutorials are
-        the references for cases that use it, and a requirement should name
-        it. One that is not built can be built and validated with
-        shelf_install; any other status cannot be used."""
-        from cfd_langgraph import solver_shelf
+        check: its tutorials are the references for cases that use it, and a
+        requirement should name it. A repository solver's programs are on
+        every case's PATH; one the agent added (origin "agent") joins only the
+        cases whose controlDict names it. One that is not built can be built
+        and validated with shelf_install; any other status cannot be used.
+        agent_solvers_allowed says whether this machine lets the study add a
+        solver itself (shelf_search, shelf_refs, shelf_fetch, shelf_add,
+        shelf_install; shelf_write when GitHub cannot be reached). github
+        says what this study found when it last tried GitHub."""
+        from cfd_langgraph import shelf_agent, solver_shelf, untrusted
         from cfd_langgraph.openfoam_version import get_profile
 
         profile = get_profile(settings.openfoam_path)
-        return {"ok": bool(profile.get("ok")), "openfoam": profile.get("label"),
-                "solvers": solver_shelf.status(profile, topic)}
+        allowed = shelf_agent.enabled() and untrusted.available()
+        out = {"ok": bool(profile.get("ok")), "openfoam": profile.get("label"),
+               "agent_solvers_allowed": allowed, "solvers": solver_shelf.status(profile, topic)}
+        if allowed:
+            out["github"] = shelf_agent.github_state(out_dir).get("state") or "not tried yet"
+            out["if_none_fits"] = ("Search for a published open-source solver before writing one for the "
+                                   "study: shelf_search (a few words), shelf_refs (its branches), shelf_fetch, "
+                                   "shelf_add, shelf_install. Write a solver for the study only when no "
+                                   "published one can be fetched, built and validated here. If GitHub cannot "
+                                   "be reached (tried three times; the tools say so), write it from memory and "
+                                   "your knowledge of CFD and OpenFOAM and add it with shelf_write, shelf_add "
+                                   "and shelf_install, built and tested like a download.")
+        return out
 
-    def shelf_install(name: str) -> dict:
+    def shelf_search(query: str) -> dict:
+        """Search github.com for a published open-source OpenFOAM solver, when
+        no shelf solver covers the study's physics. Allowed only when
+        shelf_solvers reports agent_solvers_allowed.
+
+        query: two or three words that must all appear in a repository's
+          name, description, topics or README (e.g. "porous multiphase",
+          "wave generation"); try several. Returns repositories with their
+          description, stars, the licence GitHub reports, default branch and
+          last push. GitHub allows 10 searches a minute without a login."""
+        from cfd_langgraph import shelf_agent
+
+        try:
+            return shelf_agent.search(query, study_dir=out_dir)
+        except (shelf_agent.Refused, shelf_agent.Busy) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def shelf_refs(repo: str) -> dict:
+        """The branches and tags of a repository found with shelf_search, to
+        choose the one made for the installed OpenFOAM before shelf_fetch."""
+        from cfd_langgraph import shelf_agent
+
+        try:
+            return shelf_agent.refs(repo, settings.openfoam_path, study_dir=out_dir)
+        except (shelf_agent.Refused, shelf_agent.Busy) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def shelf_fetch(name: str, repo: str, ref: str) -> dict:
+        """Download an open-source OpenFOAM solver to add to the shelf, when no
+        shelf solver covers the study's physics (shelf_solvers). Allowed only
+        when shelf_solvers reports agent_solvers_allowed.
+
+        name: a short name for it (a letter, then letters, digits, - or _).
+        repo: its https address on github.com, gitlab.com, bitbucket.org or
+          codeberg.org (shelf_search finds candidates on github.com).
+        ref: the branch, tag or full commit for the installed OpenFOAM version.
+        Returns the folder of its source (read its README, build script and
+        tutorials there with read_text_file and grep_files), the commit, the
+        license, its tutorial cases, and the format of the entry shelf_add
+        takes, with an example. The source is stored read-only; nothing of it
+        runs here."""
+        from cfd_langgraph import shelf_agent
+
+        try:
+            return shelf_agent.fetch(name, repo, ref, settings.openfoam_path, study_dir=out_dir)
+        except (shelf_agent.Refused, shelf_agent.Busy) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def shelf_write(name: str, folder: str) -> dict:
+        """Put a solver you wrote on the shelf, when GitHub cannot be reached
+        from this machine (shelf_search or shelf_fetch says so after three
+        tries) and so no published solver can be downloaded. Write it from
+        memory and your knowledge of CFD and OpenFOAM, for the installed
+        version: its source (Make/files, Make/options, the .C and .H files,
+        an Allwmake that builds it with wmake) and at least one small test
+        case under tutorials/, in a folder inside this study
+        (write_text_file). If a starter case needs a program, the solver
+        provides a program of that name.
+
+        name: a short name of your own for it (a letter, then letters,
+          digits, - or _), not the name of a published project.
+        folder: that folder, inside the study.
+        Stores a read-only copy and returns its id (the build's ref) and the
+        entry format: then shelf_add and shelf_install, as for a download.
+        After a failed build or check, edit the files and call shelf_write
+        again; each version gets its own id. The paper says the AI system
+        wrote it."""
+        from cfd_langgraph import shelf_agent
+
+        try:
+            return shelf_agent.write(name, folder, settings.openfoam_path, study_dir=out_dir)
+        except (shelf_agent.Refused, shelf_agent.Busy) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def shelf_add(name: str, solver_yaml: str, checks_py: str, build_sh: str = "") -> dict:
+        """Add a downloaded (or written) solver to the shelf: its entry
+        (solver.yaml) and the checks that decide whether its build may be
+        used (checks.py), in the format shelf_fetch (or shelf_write)
+        returned. Each check runs one of its tutorials
+        and compares a number the solver computes with a reference that does
+        not come from the solver (an analytical solution, theory, data shipped
+        with it), within a tolerance of at most 10%.
+
+        build_sh: an optional build script, kept beside the entry; the build
+          command can run it as "bash $SHELF_RECIPE_DIR/build.sh".
+        Both files are checked as data here (checks.py is not run). Returns the
+        revision number to pass to shelf_install; a corrected entry is a new
+        revision, and the same files again return the same one."""
+        from cfd_langgraph import shelf_agent
+
+        try:
+            return shelf_agent.add(name, solver_yaml, checks_py, build_sh, study_dir=out_dir)
+        except (shelf_agent.Refused, shelf_agent.Busy) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def shelf_install(name: str, revision: int = 0) -> dict:
         """Build a shelf solver for the installed OpenFOAM and run its
         validation checks (scripts/shelf_install.py, then
         scripts/shelf_validate.py). Takes from minutes to a few hours. Only a
         build that passes every check becomes usable; the result says what
-        each check measured against its reference."""
+        each check measured against its reference.
+
+        revision: for a solver added with shelf_add, the revision to build and
+          test (0: the newest). It is built and tested in a sandbox, and
+          becomes usable only if every check passes; a failed revision leaves
+          the last usable one in place."""
         from cfd_langgraph import solver_shelf
         from cfd_langgraph.openfoam_version import get_profile
 
         try:
-            solver_shelf.spec(name)
+            solver = solver_shelf.spec(name)
         except KeyError as exc:
             return {"ok": False, "error": str(exc)}
         env = {**os.environ, "PYTHONPATH": f"{_REPO_ROOT / 'src'}:{os.environ.get('PYTHONPATH', '')}"}
+        if solver_shelf.is_agent(solver):
+            return _install_agent_solver(solver["name"], int(revision or 0), env)
         steps = []
         for script, timeout in (("shelf_install.py", 4 * 3600), ("shelf_validate.py", 8 * 3600)):
             try:
@@ -14196,6 +14460,57 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                                        for e in c.get("expect") or []]}
                            for c in rec.get("checks") or []],
                 "steps": steps}
+
+    def _install_agent_solver(name: str, revision: int, env: Dict[str, str]) -> dict:
+        """An entry the agent added: built and tested in one sandboxed run
+        (scripts/shelf_install.py -> cfd_langgraph.shelf_agent.install)."""
+        from cfd_langgraph import shelf_agent
+        from cfd_langgraph.openfoam_version import get_profile
+
+        cmd = [sys.executable, str(_REPO_ROOT / "scripts" / "shelf_install.py"), name,
+               "--openfoam", settings.openfoam_path, "--study-dir", str(out_dir)]
+        if revision:
+            cmd += ["--revision", str(revision)]
+        mark = "@@SHELF_INSTALL_RESULT@@ "          # scripts/shelf_install.py RESULT_MARK
+        own: Dict[str, Any] = {}
+        try:
+            proc = subprocess.run(cmd, cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True,
+                                  timeout=shelf_agent.INSTALL_SECONDS)
+            step = {"rc": proc.returncode, "output_tail": proc.stdout[-1500:], "stderr_tail": proc.stderr[-800:]}
+            marked = [line for line in proc.stdout.splitlines() if line.startswith(mark)]
+            try:
+                own = json.loads(marked[-1][len(mark):]) if marked else {}
+            except ValueError:
+                own = {}
+        except subprocess.TimeoutExpired:
+            step = {"rc": -9, "error": "timed out"}
+        if own.get("status") == "refused" or not isinstance(own.get("attempt"), int):
+            # Refused (busy, switched off, ...) or no result: this call built
+            # nothing, whatever an earlier attempt on disk says.
+            return {"ok": False, "status": "refused" if own.get("status") == "refused" else "failed",
+                    "error": own.get("reason") or "the install reported no result", "label": shelf_agent.LABEL,
+                    "step": step}
+        profile = get_profile(settings.openfoam_path)
+        full = shelf_agent._read_json(shelf_agent.version_dir(name, profile) / "records" /
+                                      f"att-{own['attempt']}.json")
+        verdict = shelf_agent.eligibility(name, profile)
+        this_one = (verdict.get("current") or {}).get("attempt") == own["attempt"]
+        return {"ok": full.get("status") == "validated" and verdict["usable"] and this_one,
+                "status": full.get("status") or "unknown",
+                "revision": full.get("revision"), "attempt": full.get("attempt"),
+                "usable": verdict["usable"], "why_not_usable": verdict["reasons"],
+                "label": shelf_agent.LABEL, "problems": full.get("problems", []),
+                "build_errors": full.get("build_errors", []),
+                "build_log_tail": str(full.get("build_log_tail", ""))[-1200:],
+                "checks": [{"name": c.get("name"), "passed": c.get("passed"), "error": c.get("error"),
+                            "evidence": c.get("evidence"), "values": c.get("values"), "before": c.get("before"),
+                            "case": c.get("case"),
+                            "run": {k: (c.get("run") or {}).get(k)
+                                    for k in ("rc", "seconds", "stopped", "stderr_tail", "case_logs")},
+                            "expect": [{k: e.get(k) for k in ("quantity", "value", "reference", "passed", "why")}
+                                       for e in c.get("expect") or []]}
+                           for c in full.get("checks") or []],
+                "step": step}
 
     # Every file a manager tool writes goes into the study's file ledger
     # (file_ledger), so it can be found by who wrote it and what it is about,
@@ -14289,6 +14604,11 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             oed_record_candidate_results,
             oed_final_test,
             shelf_solvers,
+            shelf_search,
+            shelf_refs,
+            shelf_fetch,
+            shelf_write,
+            shelf_add,
             shelf_install,
             oed_candidate_status,
             oed_diagnose_candidate,

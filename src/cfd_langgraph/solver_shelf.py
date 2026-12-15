@@ -25,6 +25,12 @@ shelf.json says what the build reached: built, runs (its tutorials ran but no
 reference was available), validated (every check within tolerance) or failed,
 with the numbers. Studies use validated builds only. scripts/shelf_install.py
 builds, scripts/shelf_validate.py validates.
+
+A study may also add a solver itself (cfd_langgraph.shelf_agent): its entry
+lives under <root>/registry/<name>/ and carries "_origin": "agent". Such a
+solver is built and tested in a sandbox, is usable only when the machine
+owner has set CFD_SCIENTIST_AGENT_SOLVERS=1 (eligibility()), and joins only
+the path of a case that names it (run_env with the case), never every case's.
 """
 
 from __future__ import annotations
@@ -49,6 +55,25 @@ def shelf_root() -> Path:
 # --------------------------------------------------------------------------- #
 
 def registry() -> Dict[str, Dict[str, Any]]:
+    """Every solver on the shelf, by name: the repository's (solvers/), then
+    those the agent added (cfd_langgraph.shelf_agent; "_origin": "agent")."""
+    out = repository_entries()
+    try:
+        from cfd_langgraph import shelf_agent
+
+        for name, solver in shelf_agent.registry_entries().items():
+            out.setdefault(name, solver)
+    except OSError:
+        pass
+    return out
+
+
+def is_agent(solver: Dict[str, Any]) -> bool:
+    """An entry the agent added, not one written and reviewed in the repository."""
+    return solver.get("_origin") == "agent"
+
+
+def repository_entries() -> Dict[str, Dict[str, Any]]:
     """Every solver described under solvers/, by name."""
     import yaml
 
@@ -148,10 +173,39 @@ def write_record(name: str, profile: Dict[str, Any], **fields: Any) -> Dict[str,
     return doc
 
 
+def eligibility(name: str, profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Whether a study may use solver ``name`` on this installation, and if
+    not, why: {"usable", "reasons", "origin", "solver" (with "_record" and
+    "_build") when usable}. A repository entry is usable when its build is
+    validated; an agent entry as shelf_agent.eligibility decides."""
+    solver = registry().get(name)
+    if solver is None:
+        return {"name": name, "origin": "", "usable": False, "reasons": [f"no solver named {name}"],
+                "solver": None}
+    if is_agent(solver):
+        from cfd_langgraph import shelf_agent
+
+        return shelf_agent.eligibility(name, profile)
+    rec = record(name, profile)
+    ok = rec.get("status") in USABLE
+    return {"name": name, "origin": "repository", "usable": ok,
+            "reasons": [] if ok else [f"its build here is {rec.get('status') or 'not built'}"],
+            "solver": {**solver, "_record": rec, "_build": str(build_dir(name, profile))} if ok else None}
+
+
 def usable(profile: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
-    """Solvers validated for the installed version, by name, with their records."""
+    """Solvers a study may use on the installed version, by name, with their
+    records: validated repository builds, and agent solvers eligibility()
+    allows."""
     out = {}
     for name, solver in registry().items():
+        if is_agent(solver):
+            from cfd_langgraph import shelf_agent
+
+            verdict = shelf_agent.eligibility(name, profile)
+            if verdict["usable"]:
+                out[name] = verdict["solver"]
+            continue
         rec = record(name, profile)
         if rec.get("status") in USABLE:
             out[name] = {**solver, "_record": rec, "_build": str(build_dir(name, profile))}
@@ -159,10 +213,14 @@ def usable(profile: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
 
 
 def env_additions(profile: Dict[str, Any]) -> Dict[str, List[str]]:
-    """Folders every usable shelf solver adds to PATH and LD_LIBRARY_PATH."""
+    """Folders every usable repository solver adds to PATH and
+    LD_LIBRARY_PATH. Agent solvers are never on every case's path: run_env
+    adds one only to a case that names it."""
     paths: List[str] = []
     libs: List[str] = []
     for solver in usable(profile).values():
+        if is_agent(solver):
+            continue
         b = Path(solver["_build"])
         paths.append(str(b / "bin"))
         libs.append(str(b / "lib"))
@@ -173,9 +231,11 @@ def env_additions(profile: Dict[str, Any]) -> Dict[str, List[str]]:
             "LD_LIBRARY_PATH": [p for p in libs if Path(p).is_dir()]}
 
 
-def run_env(openfoam_path: str) -> Dict[str, str]:
-    """The installation's environment with every usable shelf solver on it:
-    what a case runs in."""
+def run_env(openfoam_path: str, case_dir: Optional[Path] = None) -> Dict[str, str]:
+    """The installation's environment with every usable repository solver on
+    it: what a case runs in. Given the case, also the usable agent solvers
+    its controlDict names (its application, or a library it loads); call it
+    again right before each launch, since a repair may change that."""
     from cfd_langgraph.foam_native.openfoam_env import resolve_openfoam_env
     from cfd_langgraph.openfoam_version import get_profile
 
@@ -190,6 +250,16 @@ def run_env(openfoam_path: str) -> Dict[str, str]:
     for key, values in env_additions(profile).items():
         if values:
             env[key] = ":".join(values + [env.get(key, "")]).rstrip(":")
+    if case_dir is not None:
+        from cfd_langgraph import shelf_agent
+
+        for solver in shelf_agent.solvers_for_case(Path(case_dir), profile):
+            # Recorded first: a use the study's record cannot show is not made.
+            if not shelf_agent.note_case_use(Path(case_dir), solver):
+                continue
+            b = Path(solver["_build"])
+            env["PATH"] = f"{b / 'bin'}:{env.get('PATH', '')}".rstrip(":")
+            env["LD_LIBRARY_PATH"] = f"{b / 'lib'}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(":")
     return env
 
 
@@ -219,7 +289,8 @@ def describe(profile: Dict[str, Any]) -> str:
              "physics needs it; write its cases from its own tutorials):"]
     for name, solver in found.items():
         apps = ", ".join(_case_programs(solver)) or "(library only)"
-        lines.append(f"- {name}: {' '.join(str(solver.get('summary', '')).split())} Programs: {apps}. "
+        tag = f" [{solver.get('_label')}]" if is_agent(solver) else ""
+        lines.append(f"- {name}{tag}: {' '.join(str(solver.get('summary', '')).split())} Programs: {apps}. "
                      f"Tutorials: {tutorials_dir(solver)}. How a case uses it: "
                      f"{' '.join(str(solver.get('usage', '')).split())}")
     return "\n".join(lines)
@@ -283,6 +354,8 @@ def own_runtime(case_dir: Path, profile: Optional[Dict[str, Any]] = None) -> Dic
     if not program:
         return {}
     for name, solver in usable(profile or get_profile()).items():
+        if is_agent(solver):
+            continue
         how = _own_programs(solver).get(program)
         if how is None:
             continue
@@ -312,7 +385,7 @@ def api_index(solver: Dict[str, Any]) -> str:
     written from memory called solver.getCellCenters, which pyDASolvers does
     not have (shelf_demo_dafoam_20261015_1318, case_003)."""
     classes = [str(c) for c in (solver.get("api") or [])]
-    if not classes:
+    if not classes or is_agent(solver):
         return ""
     cache = Path(solver["_build"]) / "api_index.txt"
     if cache.is_file():
@@ -389,23 +462,53 @@ def solvers_for(requirement: str, case_solver: str, profile: Dict[str, Any]) -> 
 def status(profile: Dict[str, Any], topic: str = "") -> List[Dict[str, Any]]:
     """Every registry solver with what its build reached on this installation
     (validated, built, runs, failed, needs_port, or not built), the ones whose
-    domains match ``topic`` first."""
+    domains match ``topic`` first (an agent solver by the domains of the
+    revision it is described by)."""
     reg = registry()
-    order = [c["name"] for c in candidates(topic)] if topic else []
-    names = order + [n for n in sorted(reg) if n not in order]
+    words = _words(topic) if topic else set()
+
+    def score(domains: List[Any]) -> int:
+        return len(words & {w for d in domains or [] for w in _words(d)})
+
     out = []
-    for name in names:
+    for name in sorted(reg):
         solver = reg[name]
         rec = record(name, profile)
+        if is_agent(solver):
+            from cfd_langgraph import shelf_agent
+
+            verdict = shelf_agent.eligibility(name, profile)
+            # A usable solver is described by the revision that passed its
+            # checks; newer revisions are listed apart until one passes.
+            shown = verdict["solver"] or solver
+            in_use = (verdict["current"] or {}).get("revision") if verdict["usable"] else None
+            revisions = solver.get("_revisions") or []
+            out.append({
+                "name": name,
+                "summary": " ".join(str(shown.get("summary", "")).split()),
+                "domains": shown.get("domains") or [],
+                "provides": shown.get("provides") or {},
+                "described_by_revision": shown.get("_revision"),
+                "matches_topic": score(shown.get("domains")) > 0,
+                "origin": "agent", "label": shelf_agent.LABEL,
+                "status": rec.get("status") or "not built",
+                "usable": verdict["usable"], "why_not_usable": verdict["reasons"],
+                "revision_in_use": in_use,
+                "revisions_pending": [r for r in revisions if in_use is None or r > in_use],  # unused until one passes
+                "revisions": revisions, "current": verdict["current"],
+                "last_attempt": shelf_agent.last_attempt(name, profile),
+                "checks": [{"name": c.get("name"), "passed": c.get("passed")} for c in rec.get("checks") or []],
+            })
+            continue
         entry = build_entry(solver, profile)
         out.append({
             "name": name,
             "summary": " ".join(str(solver.get("summary", "")).split()),
             "domains": solver.get("domains") or [],
-            "matches_topic": name in order,
+            "matches_topic": score(solver.get("domains")) > 0,
             "status": rec.get("status") or "not built",
             "usable": rec.get("status") in USABLE,
             "build_for_this_version": entry.get("match", "none") if entry else "none",
             "checks": [{"name": c.get("name"), "passed": c.get("passed")} for c in rec.get("checks") or []],
         })
-    return out
+    return sorted(out, key=lambda row: -score(row["domains"]))      # stable: names stay sorted within a score

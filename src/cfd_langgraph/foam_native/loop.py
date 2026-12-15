@@ -54,6 +54,31 @@ def _without_case_name(case_dir: Path, rel: Path) -> Path:
     return Path(rel)
 
 
+def _without_invented_top_folder(case_dir: Path, subtasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The files of a new case without a folder every one of them was put
+    in, when that folder holds the case (its 0/, constant/ or system/): the
+    case is the case folder itself. Written into
+    cases/case_002/viscosity-ratio-10/, a case had no controlDict at its
+    top, where its Allrun and the run tools look, and its runs failed
+    ("cannot find file .../case_002/system/controlDict"; agent_solver_live
+    run_20261206_1648). Only for a case written from nothing: a seeded case
+    (copied in after this) or one that already has its folders may hold a
+    copy of itself on purpose (a timing_case/)."""
+    paths = [Path(str(s.get("folder_name") or "")) / str(s.get("file_name") or "") for s in subtasks]
+    if not paths or any(p.is_absolute() or len(p.parts) < 2 for p in paths):
+        return subtasks
+    if any((Path(case_dir) / d).exists() for d in _CASE_FILE_DIRS):
+        return subtasks
+    top = paths[0].parts[0]
+    if (top in _CASE_FILE_DIRS or top in (".", "..") or any(p.parts[0] != top for p in paths)
+            or not any(p.parts[1] in _CASE_FILE_DIRS for p in paths)):
+        return subtasks
+    print(f"[foam-native] every file was put in {top}/; written at the case's top instead", flush=True)
+    return [{**s, "folder_name": p.parent.relative_to(top).as_posix() if len(p.parts) > 2 else "",
+             "file_name": p.name}
+            for s, p in zip(subtasks, paths)]
+
+
 # What a solver's run script (DAFoam's runScript.py) may become when it is
 # written or edited. Told only to compute what the requirement asks, the model
 # grew the 77-line starter script to 1,700-2,600 lines with up to 109 checks of
@@ -1779,7 +1804,7 @@ def _run_seeded_case(
         allrun_path.write_text(allrun_mod.build_mesh_and_solve_allrun(
             solver, case_dir=case_dir, mesh_given=mesh_given))
         allrun_path.chmod(0o755)
-    allrun_env = case_env(openfoam_path)
+    allrun_env = case_env(openfoam_path, case_dir)
     _clean_stale_run_artifacts(case_dir)
 
     remaining = max(60, max_time_limit_s - int(time.monotonic() - t0))
@@ -2688,7 +2713,9 @@ def run_foam_case(
                   "the mesh is not written as text", flush=True)
             continue
         safe.append(subtask)
-    subtasks = safe
+    seeded = given_files or any(d is not None for d in (mesh_seed_case_dir, functions_seed_case_dir,
+                                                        base_case_seed_dir))
+    subtasks = safe if seeded else _without_invented_top_folder(case_dir, safe)
     _remove_pattern_named_files(case_dir)
     given_mesh = any(d is not None and _prescribed_mesh(Path(d)) for d in (mesh_seed_case_dir, base_case_seed_dir))
     if given_mesh:
@@ -3037,7 +3064,7 @@ def run_foam_case(
 
     if start_case_dir is not None and base_case_seed_dir is not None:
         how = _apply_start_case(case_dir, Path(start_case_dir), Path(base_case_seed_dir),
-                                case_env(openfoam_path))
+                                case_env(openfoam_path, case_dir))
         print(f"[foam-native] {case_dir.name} starts {how}", flush=True)
 
     # Stage 6 — Allrun
@@ -3112,9 +3139,10 @@ def run_foam_case(
     # sourced OpenFOAM, Allrun fails at its first line ("$WM_PROJECT_DIR"
     # empty), regardless of anything the model discovers via a separate
     # run_shell call (that's a different subprocess's environment, it
-    # doesn't propagate here). Resolve the real environment once and reuse
-    # it for every retry loop iteration.
-    allrun_env = case_env(openfoam_path)
+    # doesn't propagate here). The real environment is resolved here and
+    # again before every run: a solver the agent added joins the path only of
+    # a case whose controlDict names it, and a repair may change that.
+    allrun_env = case_env(openfoam_path, case_dir)
     # Case directories are reused across relaunches (run_case_native always
     # writes to out_dir/cases/<case_id>, and a RERUN/REVISE case is handed
     # back to a subagent under the same case_id), so the very first attempt
@@ -3172,6 +3200,7 @@ def run_foam_case(
             loop_count -= 1
             break
         run_started = time.time()
+        allrun_env = case_env(openfoam_path, case_dir)
         ledger.before_run(loop_count)
         returncode, out, err, timed_out = run_script(["./Allrun"], case_dir, allrun_env, max(remaining, 60))
         _reap_case_processes(case_dir)
@@ -3367,7 +3396,7 @@ def run_foam_case(
         # ("case.foam"), and none of the case's records were made
         # (shelf_demo_hystrath_20261022_1030).
         run_result["post_processing"] = run_post_with_repairs(
-            llm, case_dir, user_requirement, allrun_env,
+            llm, case_dir, user_requirement, case_env(openfoam_path, case_dir),
             max(max_time_limit_s - (time.monotonic() - t0), 600.0),
             history=history, solver_notes=solver_notes, zero_template=zero_template, apply=apply_edits)
 
@@ -4219,7 +4248,7 @@ def refine_mesh_from_parent(
 
     block_mesh_path = case_dir / "system" / "blockMeshDict"
     parent_bmd = base_case_dir / "system" / "blockMeshDict"
-    allrun_env = case_env(openfoam_path)
+    allrun_env = case_env(openfoam_path, case_dir)
     # The parent's own Allrun may change its mesh after blockMesh
     # (snappyHexMesh adds and removes cells), so its final mesh is no measure
     # of a refinement of blockMeshDict: count the parent's blockMesh mesh.
@@ -4496,7 +4525,7 @@ def extend_run(
     ledger = _CaseLedger(case_dir)
     ledger.before_run(1, "extension run")
     returncode, out, err, timed_out = run_script(["./Allrun.extend"], case_dir,
-                                                 case_env(openfoam_path), max_time_limit_s)
+                                                 case_env(openfoam_path, case_dir), max_time_limit_s)
     out = out + "\n" + err + ("\ntimed out" if timed_out else "")
     (case_dir / "Allrun.extend.out").write_text(out)
     ledger.after_run(1, "extension run")
