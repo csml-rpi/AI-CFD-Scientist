@@ -81,6 +81,63 @@ def _plain_ask(prompt: str) -> Optional[str]:
         return None
 
 
+class _PlainTerminal:
+    """Typed lines on the plain path when stdin is a terminal but stdout is
+    not (a study run as ``cfd_cli ... | tee log`` in tmux): one thread owns
+    stdin. A line typed while a pause is asking answers it, as input() did; a
+    line typed while the study is busy is queued as a steering message and a
+    pause is requested, as the live console does.
+
+    Without it a message typed mid-run sat in stdin until the manager's whole
+    turn ended: on the pitching-wing study "submit cases 1 and 2 now" waited
+    behind a 47 h Perlmutter job (pitching_wing_rans_vs_iddes_20261214), and
+    hpc_wait_for_job, which stops early for a queued message, never saw one.
+    Piped stdin keeps input(): its lines are all there at once and are answers
+    to prompts in order, not messages typed during a run."""
+
+    def __init__(self) -> None:
+        import queue
+        import threading
+
+        self._answers: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._lock = threading.Lock()
+        self._asking = False
+        threading.Thread(target=self._read, name="cfd-stdin", daemon=True).start()
+
+    def _read(self) -> None:
+        while True:
+            try:
+                line = sys.stdin.readline()
+            except (OSError, ValueError):
+                line = ""
+            if line == "":
+                self._answers.put(None)
+                return
+            text = line.rstrip("\n")
+            with self._lock:
+                asking = self._asking
+            if asking:
+                self._answers.put(text)
+            elif text.strip():
+                STEERING_QUEUE.append(text)
+                GLOBAL_INTERRUPT.request()
+                print(f"\n✎ queued: {text}\n  (pausing at the next tool-call boundary to deliver it; "
+                      "answer `send` there)", flush=True)
+
+    def ask(self, prompt: str) -> Optional[str]:
+        print(prompt, end="", flush=True)
+        with self._lock:
+            self._asking = True
+        try:
+            answer = self._answers.get()
+            if answer is None:
+                self._answers.put(None)  # end of input stays the end
+            return answer
+        finally:
+            with self._lock:
+                self._asking = False
+
+
 def _thread_id_for(out_dir: Path) -> str:
     # One thread per study directory: resuming just means pointing at the
     # same out-dir again, no extra ID to remember or lose.
@@ -1069,8 +1126,9 @@ def _start_session(settings: Settings, out_dir: Path, payload: Any) -> None:
             )
         else:
             print(BANNER)
+            ask = _PlainTerminal().ask if sys.stdin.isatty() else _plain_ask
             _drive_study(
-                graph, payload, config, out_dir, _plain_ask, lambda: _plain_ask("\n› ")
+                graph, payload, config, out_dir, ask, lambda: ask("\n› ")
             )
     finally:
         stack.close()
