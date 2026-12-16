@@ -242,6 +242,9 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
     prompts = prompts[1:]
     first = status["attempts"][0]["problems"]
     check("a repair prompt shows the whole previous script", leaky in prompts[1], len(prompts))
+    check("a repair prompt ends on the problems, after the script",
+          prompts[1].rfind("WHY IT DID NOT PASS") > prompts[1].rfind(leaky[-200:]), len(prompts))
+    check("after an identical resubmit the script is not shown again", leaky not in prompts[2], len(prompts))
     second = status["attempts"][1]["problems"]
     check("a script identical to a failed one is flagged, not rerun",
           any("identical to attempt 2" in p for p in second), second)

@@ -35,7 +35,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from cfd_langgraph.utils import shown_script
 from cfd_langgraph.withheld_data import (
@@ -85,6 +85,12 @@ CONTRACT
    - every file that defines or holds the training set now holds only the remaining
      training samples;
    - a statistics file the scorer reads may stay as it is.
+   A stand-in row keeps its own inputs and targets, but any column, key or flag that records
+   which set or subset a sample belongs to (a split label, a flag marking a subset the scorer
+   reports separately, say) must read in the copy exactly as it reads for the real samples
+   of the set the stand-in replaces: the scorer may select its rows by it. Copied unchanged
+   from the training file, such a column would still say "training" and the scorer would
+   find no rows to score.
    Write nothing else into V and leave out files that do not change. With these copies in
    place of the originals, the scorer must score predictions for the stand-ins exactly as it
    scores predictions for the test set.
@@ -578,6 +584,27 @@ def ready(study_dir: Path) -> bool:
     return bool(status.get("ok")) and paths(study_dir)["scorer_manifest"].is_file()
 
 
+def _repair_feedback(code: Optional[str], problems: List[str], output: str) -> str:
+    """What the builder is told after a failed attempt.
+
+    The failed script goes FIRST and the problems LAST, ending on what to do.
+    With the problems first and a 28,000-character script after them, Qwen
+    returned the script it had just been shown in 10 of 10 repairs
+    (qwen_retest_20261215, PALMO). With ``code`` None the script is not shown
+    at all and a new one is asked for.
+    """
+    parts = []
+    if code is not None:
+        parts.append(f"\n\nYOUR PREVIOUS SCRIPT (it did not pass):\n{shown_script(code)}")
+    if output.strip():
+        parts.append(f"\n\nWhat it printed (tail):\n{output[-3000:]}")
+    parts.append("\n\nWHY IT DID NOT PASS:\n- " + "\n- ".join(problems))
+    parts.append("\n\nFix exactly these problems; check each one against the CONTRACT above. "
+                 + ("Return the complete corrected script." if code is not None else
+                    "Write a new, complete script from the start rather than a copy of an earlier one."))
+    return "".join(parts)
+
+
 def build(
     *,
     study_dir: Path,
@@ -604,6 +631,7 @@ def build(
     log: List[Dict[str, Any]] = []
     status: Dict[str, Any] = {"ok": False}
     earlier: Dict[str, int] = {}
+    earlier_problems: Dict[str, List[str]] = {}
     for attempt in range(1, max_attempts + 1):
         prompt = builder_prompt(starter=starter, scorer_path=scorer_path, baseline_dir=baseline_dir,
                                 test_manifest=test_manifest, feedback=feedback)
@@ -620,8 +648,8 @@ def build(
                         "nothing was changed. Change what caused the failure."]
             log.append({"attempt": attempt, "script": str(script), "rc": None, "problems": problems})
             print(f"[validation] builder attempt {attempt}: " + problems[0], flush=True)
-            feedback = ("\n\nYOUR PREVIOUS SCRIPT DID NOT PASS.\nProblems:\n- " + "\n- ".join(problems)
-                        + f"\n\nThe script:\n{shown_script(code)}\n\nReturn the complete corrected script.")
+            # Shown its script again, the model copied it again; ask for a new one.
+            feedback = _repair_feedback(None, [*earlier_problems.get(code, []), *problems], "")
             continue
         earlier[code] = attempt
         for d in (p["copy"], p["baseline"]):
@@ -660,10 +688,13 @@ def build(
                             f"starter's files, did not produce a score: {smoke}"]
                 changed = _constant_columns_changed(starter, p["copy"])
                 if changed:
-                    problems.append("For reference, columns that are the same in every row of a "
-                                    "starter file but differ in your copy:\n  " + "\n  ".join(changed))
+                    problems.append("Columns that hold one value in every row of a starter file but "
+                                    "other values in your copy. A stand-in's own inputs may differ; a "
+                                    "column that records which set or subset a row belongs to must "
+                                    "not (CONTRACT point 2):\n  " + "\n  ".join(changed))
                 for name in ("scorer_manifest", "candidate_manifest", "final_manifest"):
                     p[name].unlink(missing_ok=True)
+        earlier_problems[code] = problems
         log.append({"attempt": attempt, "script": str(script), "rc": rc, "problems": problems,
                     "smoke_test": smoke, "output_tail": output[-2000:]})
         print(f"[validation] builder attempt {attempt}: "
@@ -676,11 +707,7 @@ def build(
                       "notes": str(split.get("notes", ""))[:1000], "smoke_test": smoke,
                       "baseline_dir": str(p["baseline"])}
             break
-        feedback = (
-            "\n\nYOUR PREVIOUS SCRIPT DID NOT PASS.\nProblems:\n- " + "\n- ".join(problems)
-            + f"\n\nWhat it printed (tail):\n{output[-3000:]}\n\nThe script:\n{shown_script(code)}\n\n"
-            "Fix the cause. Return the complete corrected script."
-        )
+        feedback = _repair_feedback(code, problems, output)
     status["attempts"] = log
     p["view"].mkdir(parents=True, exist_ok=True)
     p["status"].write_text(json.dumps(status, indent=2, default=str))
