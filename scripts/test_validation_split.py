@@ -223,7 +223,9 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
     leaky = BUILDER.replace('np.savez(os.path.join(a.out, "data", "fields_train.npz"), **{n: train[n] for n in rest})',
                             'pass')
     # the second reply repeats the first script unchanged, as Qwen did when shown a cut copy
-    replies = iter([leaky, leaky, BUILDER])
+    silent = "def main():\n" + "".join("    " + l + "\n" for l in BUILDER.strip().splitlines()) + \
+        "    # the reply ended here, inside main\n"
+    replies = iter([silent, leaky, leaky, BUILDER])
     prompts = []
 
     def _reply(m):
@@ -233,14 +235,29 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
     status = vs.build(study_dir=study, starter=starter, scorer_path=starter / "scripts" / "evaluate.py",
                       baseline_dir=base, test_manifest_path=study / "withheld_test_targets" / "manifest.json",
                       llm_invoke=_reply, smoke_test=smoke)
+    check("a script that never runs its main work is told so",
+          any("printed nothing and wrote no file" in p for p in status["attempts"][0]["problems"]),
+          status["attempts"][0]["problems"])
+    status["attempts"] = status["attempts"][1:]
+    prompts = prompts[1:]
     first = status["attempts"][0]["problems"]
     check("a repair prompt shows the whole previous script", leaky in prompts[1], len(prompts))
     second = status["attempts"][1]["problems"]
     check("a script identical to a failed one is flagged, not rerun",
-          any("identical to attempt 1" in p for p in second), second)
+          any("identical to attempt 2" in p for p in second), second)
     check("a copy that leaves the stand-ins in the training file is refused",
           any("fields_train.npz" in p for p in first), first)
-    check("the corrected script passes", status.get("ok") and status.get("attempt") == 3, status)
+    check("the corrected script passes", status.get("ok") and status.get("attempt") == 4, status)
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        st, cp = Path(td) / "s", Path(td) / "c"
+        (st / "d").mkdir(parents=True); (cp / "d").mkdir(parents=True)
+        (st / "d" / "h.csv").write_text("id,tag,y\n1,A,0.1\n2,A,0.2\n")
+        (cp / "d" / "h.csv").write_text("id,tag,y\n7,B,0.3\n8,A,0.4\n")
+        diff = vs._constant_columns_changed(st, cp)
+        check("a constant column that changed in the copy is reported",
+              len(diff) == 1 and "tag" in diff[0] and "'B' x1" in diff[0] and "id" not in diff[0], diff)
     check("the scorer, run with the copy laid over, scores the stand-ins",
           set(smoke.names.get("test", [])) <= set(names["train"]) and smoke.names.get("test"), smoke.names)
     check("the starter's own files are untouched",

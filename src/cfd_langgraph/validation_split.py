@@ -336,6 +336,50 @@ def named_paths(root: Path, ids: Set[str], depth: int = 4) -> List[Path]:
     return sorted(out)
 
 
+def _constant_columns_changed(starter: Path, copy_dir: Path, limit: int = 12) -> List[str]:
+    """Columns of a changed table that hold one value in every row of the
+    starter's file and something else in the copy. A scorer that selects its
+    rows by such a column finds none in the copy and reports nan; on
+    qwen_retest_20261215/palmo_r5 the stand-ins of a file whose every row read
+    split=test, headline_slice=True were written with split=train,
+    headline_slice=False, and the builder was told only that the score was nan.
+    Facts only: some constant columns are meant to change (the stand-ins may
+    come from another case), so this is shown, never enforced."""
+    found: List[str] = []
+    for rel in copied_files(copy_dir):
+        if Path(rel).suffix.lower() != ".csv" or not (starter / rel).is_file():
+            continue
+        try:
+            with open(starter / rel, newline="") as fh:
+                rows = csv.DictReader(fh)
+                orig: Dict[str, Set[str]] = {}
+                for row in rows:
+                    for k, v in row.items():
+                        seen = orig.setdefault(k, set())
+                        if len(seen) < 2:
+                            seen.add(v)
+            constant = {k: next(iter(v)) for k, v in orig.items() if len(v) == 1}
+            if not constant:
+                continue
+            with open(copy_dir / rel, newline="") as fh:
+                counts: Dict[str, Dict[str, int]] = {k: {} for k in constant}
+                for row in csv.DictReader(fh):
+                    for k in constant:
+                        v = row.get(k)
+                        counts[k][str(v)] = counts[k].get(str(v), 0) + 1
+        except (OSError, csv.Error, UnicodeDecodeError):
+            continue
+        cols = []
+        for k, want in constant.items():
+            other = sorted(((v, n) for v, n in counts[k].items() if v != want), key=lambda x: -x[1])
+            if other:
+                got = ", ".join(f"{v!r} x{n}" for v, n in other[:2]) + (", ..." if len(other) > 2 else "")
+                cols.append(f"{k} (starter: always {want!r}; copy: {got})")
+        if cols:
+            found.append(f"{rel}: " + "; ".join(cols))
+    return found[:limit]
+
+
 def check_copy(starter: Path, copy_dir: Path, test_manifest: Dict[str, Any]) -> List[str]:
     """Everything wrong with a copy, in words the builder can act on. Empty when
     the copy may be used."""
@@ -594,6 +638,15 @@ def build(
             output, rc = f"timed out after {_BUILD_TIMEOUT_S}s", -1
         problems = [f"the script exited with code {rc}"] if rc != 0 else \
             check_copy(starter, p["copy"], test_manifest)
+        written = [f for f in p["copy"].rglob("*") if f.is_file()] + \
+            [f for f in p["baseline"].rglob("*") if f.is_file()]
+        if rc == 0 and not output.strip() and not written:
+            # r6 of qwen_retest_20261215: the replies ended inside a comment, so
+            # main() was never called; the script exited 0 having done nothing,
+            # and the builder heard only that the split file was missing.
+            tail = "\n".join(code.rstrip().splitlines()[-12:])
+            problems.append("the script exited 0 but printed nothing and wrote no file at all, so "
+                            "its main work never ran. These are its last lines:\n" + tail)
         if not problems and not any(f.is_file() for f in p["baseline"].rglob("*")):
             problems = ["the script wrote no reference result into --baseline-out."]
         smoke = ""
@@ -605,6 +658,10 @@ def build(
             if not ok:
                 problems = ["the study's scorer, run on --baseline-out with --out laid over the "
                             f"starter's files, did not produce a score: {smoke}"]
+                changed = _constant_columns_changed(starter, p["copy"])
+                if changed:
+                    problems.append("For reference, columns that are the same in every row of a "
+                                    "starter file but differ in your copy:\n  " + "\n  ".join(changed))
                 for name in ("scorer_manifest", "candidate_manifest", "final_manifest"):
                     p[name].unlink(missing_ok=True)
         log.append({"attempt": attempt, "script": str(script), "rc": rc, "problems": problems,
