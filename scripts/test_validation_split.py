@@ -222,14 +222,25 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
 
     leaky = BUILDER.replace('np.savez(os.path.join(a.out, "data", "fields_train.npz"), **{n: train[n] for n in rest})',
                             'pass')
-    replies = iter([leaky, BUILDER])
+    # the second reply repeats the first script unchanged, as Qwen did when shown a cut copy
+    replies = iter([leaky, leaky, BUILDER])
+    prompts = []
+
+    def _reply(m):
+        prompts.append(m[-1][1])
+        return next(replies)
+
     status = vs.build(study_dir=study, starter=starter, scorer_path=starter / "scripts" / "evaluate.py",
                       baseline_dir=base, test_manifest_path=study / "withheld_test_targets" / "manifest.json",
-                      llm_invoke=lambda m: next(replies), smoke_test=smoke)
+                      llm_invoke=_reply, smoke_test=smoke)
     first = status["attempts"][0]["problems"]
+    check("a repair prompt shows the whole previous script", leaky in prompts[1], len(prompts))
+    second = status["attempts"][1]["problems"]
+    check("a script identical to a failed one is flagged, not rerun",
+          any("identical to attempt 1" in p for p in second), second)
     check("a copy that leaves the stand-ins in the training file is refused",
           any("fields_train.npz" in p for p in first), first)
-    check("the second script passes", status.get("ok") and status.get("attempt") == 2, status)
+    check("the corrected script passes", status.get("ok") and status.get("attempt") == 3, status)
     check("the scorer, run with the copy laid over, scores the stand-ins",
           set(smoke.names.get("test", [])) <= set(names["train"]) and smoke.names.get("test"), smoke.names)
     check("the starter's own files are untouched",

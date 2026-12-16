@@ -37,6 +37,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Set, Tuple
 
+from cfd_langgraph.utils import shown_script
 from cfd_langgraph.withheld_data import (
     VALIDATION_VIEW_DIR,
     data_listing,
@@ -558,6 +559,7 @@ def build(
     feedback = ""
     log: List[Dict[str, Any]] = []
     status: Dict[str, Any] = {"ok": False}
+    earlier: Dict[str, int] = {}
     for attempt in range(1, max_attempts + 1):
         prompt = builder_prompt(starter=starter, scorer_path=scorer_path, baseline_dir=baseline_dir,
                                 test_manifest=test_manifest, feedback=feedback)
@@ -568,6 +570,16 @@ def build(
             continue
         script = p["builder"] / f"build_validation_attempt{attempt}.py"
         script.write_text(code)
+        if code in earlier:
+            # Running it again would fail the same way; say so instead.
+            problems = [f"this script is identical to attempt {earlier[code]}'s, which already failed: "
+                        "nothing was changed. Change what caused the failure."]
+            log.append({"attempt": attempt, "script": str(script), "rc": None, "problems": problems})
+            print(f"[validation] builder attempt {attempt}: " + problems[0], flush=True)
+            feedback = ("\n\nYOUR PREVIOUS SCRIPT DID NOT PASS.\nProblems:\n- " + "\n- ".join(problems)
+                        + f"\n\nThe script:\n{shown_script(code)}\n\nReturn the complete corrected script.")
+            continue
+        earlier[code] = attempt
         for d in (p["copy"], p["baseline"]):
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir(parents=True)
@@ -609,7 +621,7 @@ def build(
             break
         feedback = (
             "\n\nYOUR PREVIOUS SCRIPT DID NOT PASS.\nProblems:\n- " + "\n- ".join(problems)
-            + f"\n\nWhat it printed (tail):\n{output[-3000:]}\n\nThe script:\n{code[:14000]}\n\n"
+            + f"\n\nWhat it printed (tail):\n{output[-3000:]}\n\nThe script:\n{shown_script(code)}\n\n"
             "Fix the cause. Return the complete corrected script."
         )
     status["attempts"] = log

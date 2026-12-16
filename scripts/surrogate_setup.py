@@ -36,6 +36,8 @@ for _p in (str(_SCRIPTS_DIR), str(_REPO_ROOT / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from cfd_langgraph.utils import shown_script  # noqa: E402
+
 ADAPTER_FILENAME = "surrogate_adapter.py"
 MAX_ADAPTER_ATTEMPTS = 4
 _SCORER_SOURCE_CHARS = 14000
@@ -298,7 +300,7 @@ def _feedback_block(prev_source: str, output_tail: str, per_metric: Dict[str, Tu
         "\n\nYOUR PREVIOUS ATTEMPT FAILED ITS SELF-TEST ON THE BASELINE RESULT.\n"
         f"Per-metric verdicts:\n{verdicts}\n\n"
         f"What the script printed (tail):\n{output_tail[-4000:]}\n\n"
-        f"The script that produced this:\n{prev_source[:12000]}\n\n"
+        f"The script that produced this:\n{shown_script(prev_source)}\n\n"
         "Fix the cause the output shows. Return the complete corrected script."
     )
 

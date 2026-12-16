@@ -22,6 +22,13 @@ def bootstrap_paths() -> Path:
     return root
 
 
+def _shown_script(code: str) -> str:
+    bootstrap_paths()
+    from cfd_langgraph.utils import shown_script
+
+    return shown_script(code)
+
+
 def _ensure_foam_marker(case_dir: Path) -> Path:
     marker = case_dir / f"{case_dir.name}.foam"
     if not marker.exists():
@@ -557,7 +564,7 @@ def _llm_pyvista_batch_qoi(
             "        OUT_JSON = pathlib.Path(_inp['out_json'])\n"
             "and use only CASE_DIRS, FOAM_MARKERS and OUT_JSON from then on.\n\n"
             f"Previous error:\n{last_err or '(none)'}\n\n"
-            f"Previous script (for repair):\n{last_script[:12000] if last_script else '(none)'}\n"
+            f"Previous script (for repair):\n{_shown_script(last_script) if last_script else '(none)'}\n"
         )
         try:
             resp = llm.invoke(

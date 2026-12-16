@@ -12,6 +12,27 @@ _LATEX_FENCE_RE = re.compile(
 )
 
 
+# How much of a previous script a repair prompt shows. A script cut silently
+# at 14,000 characters was handed back unchanged as the "fix", three times in a
+# row, because the model took the cut text for the whole script
+# (qwen_retest_20261215/palmo_r5, validation builder attempts 2-4).
+SHOWN_SCRIPT_CHARS = 60000
+
+
+def shown_script(code: str, limit: int = SHOWN_SCRIPT_CHARS) -> str:
+    """A previous script for a repair prompt: whole when it fits, otherwise
+    cut with a marker that says so and how much is missing, so a model never
+    takes part of a script for all of it."""
+    code = str(code or "")
+    if len(code) <= limit:
+        return code
+    head = code[: limit * 2 // 3]
+    tail = code[-(limit // 3):]
+    return (head + f"\n\n# ===== [NOT SHOWN: {len(code) - len(head) - len(tail)} characters of the "
+            "script are left out here; your script was longer than this prompt can show. Return "
+            "a complete script, written shorter.] =====\n\n" + tail)
+
+
 def strip_json_fences(text: str) -> str:
     """Remove markdown ```json ... ``` fences, returning the inner content.
 
