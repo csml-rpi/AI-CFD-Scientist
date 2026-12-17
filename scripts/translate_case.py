@@ -141,6 +141,22 @@ def build_prompt(*, case: Path, source: Path, profile: Dict[str, Any], check: Di
     return "\n".join(parts)
 
 
+# A solver's folders that go first on the search paths of the sandboxed shell
+# only (read by code_mod_agentic.strict_shell).
+SHELL_FIRST_PATH, SHELL_FIRST_LIB = "CFD_SCIENTIST_SHELL_FIRST_PATH", "CFD_SCIENTIST_SHELL_FIRST_LIB"
+
+
+def _tainted(*folders: Path) -> bool:
+    """Whether one of them holds files of an exposed study; one that cannot
+    be read through counts."""
+    from cfd_langgraph import case_sandbox
+
+    try:
+        return any(case_sandbox.tainted(f) for f in folders)
+    except OSError:
+        return True
+
+
 def translate(*, source: Path, dest: Path, output: Path, openfoam_path: str, model: str,
               timeout_s: int, max_turns: int, extra_path: str = "", extra_lib: str = "") -> Dict[str, Any]:
     profile = get_profile(openfoam_path)
@@ -149,18 +165,38 @@ def translate(*, source: Path, dest: Path, output: Path, openfoam_path: str, mod
         os.environ["WM_PROJECT_DIR"] = profile["project_dir"]
     # A third-party solver's programs and libraries, for the checks and for the
     # agent's shell alike.
-    if extra_path:
-        os.environ["PATH"] = f"{extra_path}:{os.environ.get('PATH', '')}"
-    if extra_lib:
-        os.environ["LD_LIBRARY_PATH"] = f"{extra_lib}:{os.environ.get('LD_LIBRARY_PATH', '')}"
+    # From (or for) a study exposed to solver code nobody reviewed, they go
+    # first only inside the sandbox (code_mod_agentic.strict_shell): on this
+    # process's own PATH, a program named bash there would run on the host.
+    from cfd_langgraph import case_sandbox
+
+    firsts = [Path(f) for f in f"{extra_path}:{extra_lib}".split(":") if f and os.path.isdir(f)]
+    if firsts and (case_sandbox.needed(source, dest, *firsts) or _tainted(source, *firsts)):
+        os.environ[SHELL_FIRST_PATH], os.environ[SHELL_FIRST_LIB] = extra_path, extra_lib
+    else:
+        if extra_path:
+            os.environ["PATH"] = f"{extra_path}:{os.environ.get('PATH', '')}"
+        if extra_lib:
+            os.environ["LD_LIBRARY_PATH"] = f"{extra_lib}:{os.environ.get('LD_LIBRARY_PATH', '')}"
     target = profile.get("project_dir", openfoam_path)
     # What the source builds from its own Make/files counts for the copy,
     # which holds only its inputs.
     paths = {"extra_path": extra_path, "extra_lib": extra_lib, "built_from": str(source)}
     result: Dict[str, Any] = {"source": str(source), "case": str(dest), "version": profile.get("label")}
+    # A starter from a study exposed to solver code nobody reviewed exposes
+    # this one: its files run only in the sandbox from here on, and this
+    # translation's shell is the strict one (code_mod_agentic.strict_shell).
+    study = case_sandbox._study(None)
+    if study is not None:
+        case_sandbox.note_source(study, source)
     first = check_case(source, openfoam_path=target, **paths)
     result["initial_check"] = first
     copy_inputs(source, dest)
+    # A solver folder put first on the search paths from an exposed study
+    # (or shelf) exposes the copy too: its shell is then the strict one.
+    for folder in f"{extra_path}:{extra_lib}".split(":"):
+        if folder and os.path.isdir(folder):
+            case_sandbox.carry_mark(Path(folder), dest)
     if first.get("ok"):
         result.update(status="aligned", check=first)
         _write(output, result)
@@ -252,7 +288,9 @@ def main() -> int:
         return 0 if verdict.get("ok") else 1
     if not a.out or not a.output:
         ap.error("--out and --output are required unless --check")
-    res = translate(source=case, dest=Path(a.out).resolve(), output=Path(a.output).resolve(),
+    # The copy's path as given, not followed: a link a crash left on the way
+    # to it is found (and refused) after recovery (copy_inputs).
+    res = translate(source=case, dest=Path(os.path.abspath(a.out)), output=Path(os.path.abspath(a.output)),
                     openfoam_path=a.openfoam, model=a.model, timeout_s=a.timeout, max_turns=a.max_turns,
                     extra_path=a.extra_path, extra_lib=a.extra_lib)
     print(json.dumps({k: res.get(k) for k in ("status", "case", "version")}, indent=2))

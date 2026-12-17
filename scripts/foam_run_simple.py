@@ -147,7 +147,11 @@ def _ensure_allrun(case_dir: Path) -> Path:
 def run(base_case: Path, output_dir: Path, openfoam_bashrc: Optional[Path] = None,
         timeout_seconds: int = 21600) -> Dict[str, Any]:
     """Run the case. Returns a result dict."""
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running a case with foam_run_simple", base_case, output_dir)
     src = _resolve_case_dir(base_case)
+    # The case itself, found inside a wrapper folder, may carry the mark.
+    require_contained("Running a case with foam_run_simple", src)
     if not (src / "constant").is_dir() and not (src / "system").is_dir():
         return {
             "status": "FAILED",
@@ -204,6 +208,9 @@ def run(base_case: Path, output_dir: Path, openfoam_bashrc: Optional[Path] = Non
             ),
         }
 
+    # And the folder that actually runs, last, with the installation it
+    # sources (one an agent-added solver came into is exposed too).
+    require_contained("Running a case with foam_run_simple", case, Path(bashrc))
     shell_cmd = (
         f". \"{bashrc}\" && cd \"{case}\" && ./Allrun"
     )

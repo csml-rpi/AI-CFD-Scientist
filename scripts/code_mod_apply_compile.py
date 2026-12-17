@@ -1727,6 +1727,9 @@ def _apply_compile_fixes(case_dir: Path, class_name: str, err_text: str, mode: s
 
 
 def main() -> int:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from cfd_langgraph.case_sandbox import require_contained_argv
+    require_contained_argv("Compiling a case's code (code_mod_apply_compile)")
     parser = argparse.ArgumentParser(description="Apply code-mod build result, generate files, patch dictionaries, compile/verify.")
     parser.add_argument("--build-result", required=True, type=str)
     parser.add_argument("--output", required=True, type=str)
@@ -1758,6 +1761,11 @@ def main() -> int:
         return 1
 
     case_dir = Path(case_path).expanduser().resolve()
+    # The case it resolved to, not only the files named on the command line
+    # (a build record outside an exposed study can name a case inside one):
+    # its model is never generated and compiled here, on the host.
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Compiling a case's code (code_mod_apply_compile)", case_dir)
     print(f"[CODEMOD] Resolved case dir: {case_dir}")
     print(f"[CODEMOD] Class name: {class_name}")
     print(f"[CODEMOD] Mode: {mode}")

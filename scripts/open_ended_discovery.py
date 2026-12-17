@@ -502,6 +502,8 @@ def _run_bound_comparator(case_dir: Path, objective_contract: Dict[str, Any]) ->
         OpenFOAM `<app> -postProcess -latestTime` BEFORE comparator runs)
     Always tries to surface RMSE-like text from disk if stdout doesn't have it.
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Running the bound comparator", case_dir)
     # Defensive auto-recovery: if the case has function objects defined but
     # their outputs aren't at the latest time (e.g. case ran with
     # -noFunctionObjects, or function objects crashed mid-run), trigger
@@ -535,6 +537,9 @@ def _run_bound_comparator(case_dir: Path, objective_contract: Dict[str, Any]) ->
                 refs.append(c)
                 break
     ref = refs[0] if refs else None
+    # What actually runs and is read, not only the case: a comparator or a
+    # reference taken from a study exposed to solver code nobody reviewed.
+    require_contained("Running the bound comparator", sp, sp.parent, ref)
 
     out_dir = case_dir / "_oed_comparison_bound"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1419,6 +1424,8 @@ def _run_python_script_iteration(
     timeline_path: Path,
 ) -> Dict[str, Any]:
     """Write and execute an LLM-authored Python script; return stdout/stderr."""
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("A discovery iteration's analysis script", run_dir)
     # Include a slug for the script purpose if provided.
     slug = _slugify_variant(action.get("script_description") or action.get("script_name") or "")
     slug_part = f"_{slug}" if slug else ""
@@ -1587,6 +1594,8 @@ def _compute_cf_metrics(
       4. Execute the script and capture the result.
       5. Apply generic sign/scale anomaly detection on the raw output numbers.
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("Computing discovery metrics", case_dir)
     _bootstrap(repo_root)
     starter_understanding = starter_understanding or {}
     objective_contract = objective_contract or {}

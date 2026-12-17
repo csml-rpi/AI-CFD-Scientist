@@ -173,6 +173,8 @@ def run_openfoam_postprocess(
     openfoam.com) or `foamPostProcess -solver <module>` (openfoam.org 11+).
     Returns {ok, rc, stdout_tail, stderr_tail, app, args}.
     """
+    from cfd_langgraph.case_sandbox import require_contained
+    require_contained("OpenFOAM post-processing of a case", case_dir)
     from cfd_langgraph.openfoam_version import case_solver, get_profile
 
     cd = Path(case_dir)
@@ -184,6 +186,8 @@ def run_openfoam_postprocess(
     bashrc_path = _resolve_bashrc(bashrc)
     if not bashrc_path:
         return {"ok": False, "rc": -1, "error": "no OpenFOAM installation found (set WM_PROJECT_DIR)"}
+    # The installation it sources counts too (an agent-added solver's).
+    require_contained("OpenFOAM post-processing of a case", case_dir, Path(bashrc_path))
 
     if profile.get("solver_style") == "modules" or (profile.get("utilities") or {}).get("foamPostProcess"):
         args = ["foamPostProcess"] + (["-solver", solver["module"]] if solver["module"] else []) + ["-latestTime"]

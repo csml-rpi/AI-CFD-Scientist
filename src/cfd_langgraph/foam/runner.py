@@ -37,6 +37,8 @@ class FoamAgentRunner:
         ]
 
     def run(self, user_requirement_path: Path, output_dir: Path, project_root: Path, execute: bool = False) -> Dict[str, Any]:
+        from cfd_langgraph.case_sandbox import require_contained
+        require_contained("Running a case with the Foam-Agent runner", output_dir)
         cmd = self.plan_command(user_requirement_path, output_dir)
         if not execute:
             return {"planned": True, "cmd": cmd, "cwd": str(project_root)}
