@@ -779,11 +779,34 @@ check("fit rules: write the fitted value where the run reads it",
       "WRITE THE FITTED VALUE INTO THE FILE" in withplan)
 
 # And the sandbox must make orphaning impossible, not merely discouraged.
-import inspect as _insp
-src = _insp.getsource(_c2.Sandbox.run_bash)
+# Checked by running it too: a process left in the background ends with the
+# call. Without its own PID namespace the call lasts until that process ends.
+import shutil as _shutil
+import time as _time
+import uuid as _uuid
+_shell_dir = Path(tempfile.mkdtemp(prefix="cfd_shell_"))
+_shell = _c2.Sandbox(run_dir=_shell_dir, starter_case=_shell_dir, wm_project_dir=None)
+_argv = _shell._plain_shell("bwrap", [], [], _shell_dir, "true")
+check("--die-with-parent is still set", "--die-with-parent" in _argv)
 check("the shell sandbox unshares the PID namespace so nothing outlives the call",
-      '"--unshare-pid"' in src)
-check("--die-with-parent is still set", '"--die-with-parent"' in src)
+      "--unshare-pid" in _argv)
+_tag = f"cfd-orphan-{_uuid.uuid4().hex}"
+_called = _time.monotonic()
+_left = _shell.run_bash(f"nohup bash -c 'exec -a {_tag} sleep 60' >/dev/null 2>&1 & sleep 1; echo started")
+_took = _time.monotonic() - _called
+
+
+def _cmdline(proc):
+    try:
+        return (proc / "cmdline").read_bytes()
+    except OSError:  # it ended meanwhile
+        return b""
+
+
+_alive = [p.name for p in Path("/proc").glob("[0-9]*") if _tag.encode() in _cmdline(p)]
+check("a background process ends with the call",
+      "started" in _left.get("stdout", "") and not _alive and _took < 30, (_left, _alive, _took))
+_shutil.rmtree(_shell_dir, ignore_errors=True)
 
 
 

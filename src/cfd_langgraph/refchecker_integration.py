@@ -77,6 +77,16 @@ def run_refchecker_on_tex(
     if os.environ.get("CFD_REFCHECKER_ENABLE", "1") != "1":
         return True, ""
 
+    # It reads the paper with the network and the home folder at hand: not
+    # on a paper of a study exposed to solver code nobody reviewed
+    # (case_sandbox), whose text such code could have written.
+    from cfd_langgraph import case_sandbox
+
+    if case_sandbox.needed(Path(tex_path), Path(out_dir)):
+        if verbose:
+            print("[Writer] refchecker skipped: the paper's study is exposed to solver code nobody reviewed.")
+        return False, ""
+
     academic = shutil.which("academic-refchecker")
     if not academic:
         # Optional dependency: skip gracefully if not installed.
