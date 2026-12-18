@@ -499,14 +499,25 @@ def _arrays(path: Path) -> Optional[Dict[str, Any]]:
 
 def difference(a: Path, b: Path) -> Optional[float]:
     """How far apart two seeds' predictions are: the median, over the arrays
-    they share, of the RMS difference relative to the array's own spread. None
-    when the files cannot be compared as numbers."""
+    they share that hold predictions, of the RMS difference relative to the
+    array's own spread. 0.0 when every shared array is the same in both; None
+    when the files cannot be compared as numbers.
+
+    An array the same in both files is a column the candidate carried over --
+    the inputs a prediction file repeats beside the predicted values (naca,
+    reynolds, mach, alpha_deg in a PALMO file) -- and one constant within
+    each file is a label such as the seed's own number. Neither says whether
+    two seeds' predictions differ, so neither takes part. Counted in, the
+    four repeated input columns of qwen palmo_r5/r6 files outvoted the three
+    predicted ones: the median came out exactly 0 and seven candidates whose
+    seeds had trained apart were rejected as copies."""
     import numpy as np
 
     x, y = _arrays(a), _arrays(b)
     if not x or not y:
         return None
     ratios = []
+    compared = 0
     for k in x:
         if k not in y or x[k].shape != y[k].shape or not np.issubdtype(x[k].dtype, np.number):
             continue
@@ -514,9 +525,17 @@ def difference(a: Path, b: Path) -> Optional[float]:
         finite = np.isfinite(u) & np.isfinite(v)
         if not finite.any():
             continue
-        spread = float(np.std(u[finite]))
-        ratios.append(float(np.sqrt(np.mean((u[finite] - v[finite]) ** 2))) / (spread if spread > 0 else 1.0))
-    return float(np.median(ratios)) if ratios else None
+        compared += 1
+        u, v = u[finite], v[finite]
+        if np.array_equal(u, v):
+            continue
+        spread = float(np.std(u))
+        if spread == 0.0 and float(np.std(v)) == 0.0:
+            continue
+        ratios.append(float(np.sqrt(np.mean((u - v) ** 2))) / (spread if spread > 0 else 1.0))
+    if ratios:
+        return float(np.median(ratios))
+    return 0.0 if compared else None
 
 
 def seed_copies(out_dir: Path, spec: Dict[str, Any]) -> List[str]:

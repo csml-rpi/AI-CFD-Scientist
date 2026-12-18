@@ -337,6 +337,22 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
     p1 = cand / "framework_scored" / "predictions" / "pred_test_seed0.npz"
     p2 = cand / "framework_scored" / "predictions" / "pred_test_seed1.npz"
     check("independent seeds are not flagged", (pc.difference(p1, p2) or 0) > pc.NEAR_COPY, pc.difference(p1, p2))
+    # A prediction file that repeats its inputs beside the predicted values
+    # (and labels its seed), as qwen palmo_r5/r6 candidates wrote them.
+    head = "naca,reynolds,mach,alpha_deg,cl_pred,cd_pred,cm_pred,seed\n"
+    rows = [(24, 2e6, 0.55, 9.0, 0.2759, 0.0674, 0.0603), (6, 8e6, 0.55, -4.0, -0.4996, 0.0111, -0.0046),
+            (12, 1e6, 0.3, 2.0, 0.21, 0.0089, -0.031), (9, 4e6, 0.7, 5.0, 0.62, 0.0123, -0.012)]
+    csvs = {}
+    for k, jitter in ((0, 0.0), (1, 0.004), (2, 0.0)):
+        f = disc / f"repeat_inputs_seed{k}.csv"
+        f.write_text(head + "".join(f"{r[0]},{r[1]},{r[2]},{r[3]},{r[4] * (1 + jitter * (i + 1))},"
+                                    f"{r[5] * (1 - jitter * (i + 1))},{r[6] + jitter * (i + 1)},{k}\n"
+                                    for i, r in enumerate(rows)))
+        csvs[k] = f
+    d01 = pc.difference(csvs[0], csvs[1])
+    check("seeds that differ only in their predicted columns are not flagged", (d01 or 0) > pc.NEAR_COPY, d01)
+    d02 = pc.difference(csvs[0], csvs[2])
+    check("seeds whose predicted columns are equal are flagged, seed label aside", d02 == 0.0, d02)
 
     print("== 6. the final re-run on the real data")
     final_out = cand / "final_test" / "predictions"
