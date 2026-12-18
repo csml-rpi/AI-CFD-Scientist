@@ -793,6 +793,25 @@ class Sandbox:
 
         install = find_installation(str(self.wm) if self.wm else "")
         bashrc = str(Path(install) / "etc" / "bashrc") if install else None
+        # Coefficients set under <model>Coeffs go also where the model reads
+        # them, before anything this command launches can read the file (see
+        # cfd_langgraph.coeff_check; the solver wrapper repeats it for serial
+        # launches a script makes after editing the file).
+        coeff_note = ""
+        try:
+            from cfd_langgraph import coeff_check
+
+            copied = []
+            for case in coeff_check.case_dirs_under(self.run_dir):
+                copied += [f"{case.name}: {line}" for line in coeff_check.mirror_model_coeffs(case, bashrc)]
+            if copied:
+                coeff_note = (
+                    "Before this command ran, coefficients set under the model's Coeffs block in "
+                    "constant/momentumTransport were copied to the levels this OpenFOAM model reads "
+                    "them from (kOmegaSSTLM and models built on it read the RAS dictionary itself, "
+                    "so values under <model>Coeffs alone are ignored): " + "; ".join(copied[:12]))
+        except Exception:  # noqa: BLE001
+            coeff_note = ""
         prefix = f". \"{bashrc}\" >/dev/null 2>&1 && " if bashrc else ""
         # Validated third-party solvers on the shelf (cfd_langgraph.solver_shelf)
         # go on PATH / LD_LIBRARY_PATH after the bashrc, which would reset them.
@@ -981,6 +1000,8 @@ class Sandbox:
         }
         if trimmed_note:
             result["timeout_note"] = trimmed_note
+        if coeff_note:
+            result["coefficients_note"] = coeff_note
         self._note_bash_result(repeat_key, result)
         state_after = self._run_dir_state()
         self.last_call_changed = state_after != state_before
@@ -1756,12 +1777,26 @@ PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$here" | paste -sd: -)"
 # solver with 41% of a core. Rank 0 of a parallel run takes one slot per rank;
 # the other ranks take none, so a half-started job cannot hold slots.
 size="${{OMPI_COMM_WORLD_SIZE:-${{PMI_SIZE:-1}}}}"
+# Model coefficients set under <model>Coeffs are copied to the level the model
+# reads (kOmegaSSTLM in OpenFOAM 10 reads the RAS dictionary itself and ran on
+# its defaults otherwise: cfd_langgraph/coeff_check.py). A serial launch only:
+# the ranks of a parallel run read the file at once, and Sandbox.run_bash has
+# already done this before the command started.
+if [ "$size" = "1" ] && [ -x "{python}" ] && [ -f "{coeffs}" ]; then
+    case_dir="$PWD"; prev=""
+    for a in "$@"; do [ "$prev" = "-case" ] && case_dir="$a"; prev="$a"; done
+    "{python}" "{coeffs}" "$case_dir" || true
+fi
 if [ "$rank" = "0" ] && [ -x "{python}" ] && [ -f "{slots}" ]; then
     exec "{python}" "{slots}" exec --count "$size" -- {name} "$@"
 fi
 exec {name} "$@"
 """
 
+
+_COEFF_CHECK_SCRIPT = str(
+    Path(__file__).resolve().parent.parent / "src" / "cfd_langgraph" / "coeff_check.py"
+)
 
 _MACHINE_SLOTS_SCRIPT = str(
     Path(__file__).resolve().parent.parent / "src" / "cfd_langgraph" / "scheduling" / "machine_slots.py"
@@ -1810,7 +1845,8 @@ def _solver_shim_dir(names: Sequence[str] = _SOLVER_NAMES) -> str:
             if not path.is_file():
                 tmp = shim / f".{name}.tmp{os.getpid()}"
                 tmp.write_text(_SOLVER_SHIM.format(name=name, python=sys.executable,
-                                                   slots=_MACHINE_SLOTS_SCRIPT))
+                                                   slots=_MACHINE_SLOTS_SCRIPT,
+                                                   coeffs=_COEFF_CHECK_SCRIPT))
                 tmp.chmod(0o755)
                 tmp.replace(path)
         return str(shim)

@@ -1210,6 +1210,12 @@ def set_averaging_start(control_dict: Path, start: float, env: Optional[Dict[str
     return averaged
 
 
+# The flow itself: what potentialFoam, setFields and mapFields overwrite when a
+# run is restarted from rest. Turbulence fields are left out on purpose: a
+# candidate may add or reset a model's own field without restarting the flow.
+SETTLED_FLOW_FIELDS = ("U", "p", "p_rgh")
+
+
 def make_start_case(level: Path | str, dest: Path | str, decision: StartDecision, *,
                     env: Optional[Dict[str, str]] = None) -> Path:
     """The case every later run copies: the level's mesh and setup, starting
@@ -1258,11 +1264,19 @@ def make_start_case(level: Path | str, dest: Path | str, decision: StartDecision
     if decision.from_settled_state:
         _set_entry(cd, "endTime", f"{decision.run_length:g}", env)
         averaged = set_averaging_start(cd, decision.averaging_start or 0.0, env)
+    # Fingerprints of the settled flow handed out, so a run that replaced it
+    # (potentialFoam, setFields, mapFields, fresh uniform fields) can be told
+    # from one that continued it: scoring compares against these.
+    import hashlib
+
+    fingerprints = {name: hashlib.sha256((dest / "0" / name).read_bytes()).hexdigest()
+                    for name in taken if name in SETTLED_FLOW_FIELDS}
     (dest / "start_decision.json").write_text(json.dumps({
         "source_level": str(level), "from_settled_state": decision.from_settled_state,
         "settled_time": decision.settled_time, "run_length": decision.run_length,
         "averaging_start": decision.averaging_start, "averaging_set_in": averaged,
         "fields_taken_from_settled_state": taken, "reason": decision.reason,
+        "settled_field_sha256": fingerprints,
     }, indent=2))
     return dest
 

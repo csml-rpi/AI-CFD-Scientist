@@ -2694,6 +2694,130 @@ def _same_force_history(case_dir: Path, other_dir: Path) -> bool:
     return True
 
 
+def _same_time_folder(case_dir: Path, baseline_dir: Path, time: float) -> bool:
+    """Whether ``case_dir``'s time folder at ``time`` holds the baseline's own
+    flow there: the velocity and pressure fields every OpenFOAM flow solver
+    solves for (U, and p / p_rgh where written) are byte for byte the same in
+    both. A folder the case copied rather than computed: two solutions that
+    differ anywhere do not agree in every digit of U over the whole mesh.
+
+    Only solved fields count. Post-processed ones (wallShearStress, yPlus) are
+    rewritten whenever a function object or postProcess runs on that time, so
+    on ph_codex_20260902_1806 they differed while U, p, nut, nuTilda and phi
+    were the starter's to the byte -- and the starter's 0/ folder holds those
+    derived fields too, so "the files of 0/" cannot tell them apart."""
+    def folder(root: Path) -> Optional[Path]:
+        try:
+            for child in root.iterdir():
+                if child.is_dir():
+                    try:
+                        if abs(float(child.name) - time) <= 1e-9 * max(1.0, abs(time)):
+                            return child
+                    except ValueError:
+                        continue
+        except OSError:
+            return None
+        return None
+
+    mine, theirs = folder(case_dir), folder(baseline_dir)
+    if mine is None or theirs is None:
+        return False
+    compared = 0
+    try:
+        for name in ("U", "p", "p_rgh"):
+            f, other = mine / name, theirs / name
+            if not f.is_file() or not other.is_file():
+                if name == "U":
+                    return False
+                continue
+            if f.stat().st_size != other.stat().st_size or f.read_bytes() != other.read_bytes():
+                return False
+            compared += 1
+    except OSError:
+        return False
+    return compared > 0
+
+
+def _reinitialised_settled_fields(case_dir: Path, decision: Dict[str, Any]) -> List[str]:
+    """The settled-flow fields (start_decision.json's fingerprints) this case's
+    0/ no longer holds. Every run of a group that starts from the settled flow
+    continues it; one whose 0/U was rewritten (potentialFoam and the like)
+    restarted from rest and is scored against a baseline run another way. On
+    the SD7003 studies stock LM restarted that way scored 16-46% "better" than
+    the baseline with no model change at all. Empty when the group starts from
+    rest or its decision predates the fingerprints."""
+    import hashlib
+
+    prints = decision.get("settled_field_sha256") if decision.get("from_settled_state") else None
+    if not isinstance(prints, dict):
+        return []
+    replaced: List[str] = []
+    for name, sha in prints.items():
+        try:
+            if hashlib.sha256((case_dir / "0" / name).read_bytes()).hexdigest() != sha:
+                replaced.append(name)
+        except OSError:
+            replaced.append(name)
+    return replaced
+
+
+_TEXT_SUFFIXES = {".json", ".txt", ".csv", ".md", ".py", ".sh", ".yaml", ".yml", ".log", ".cfg", ".ini", ".toml"}
+
+
+def _models_copied_not_trained(candidate: Path, models: Path, min_bytes: int = 4096) -> List[str]:
+    """Files the final re-training wrote into ``models`` that are byte for byte
+    files the candidate already had: trained weights carried in, not trained.
+
+    The final test re-runs train.sh on the full training data. A pipeline that
+    ships weights trained during the search (on the validation split's
+    training part) and copies them in is not re-trained by that: the AirfRANS
+    headline (airfrans_codex_20261009, sparse_eql_mortar_residual) copied
+    model/frozen/seed*.pt, hash-pinned, from an earlier candidate trained on
+    61 of the 103 training simulations, and its "full-data" test score kept
+    that backbone. Text files (settings, logs, code) do not count; a weight
+    file is never identical by chance."""
+    import hashlib
+
+    def digest(f: Path) -> str:
+        h = hashlib.sha256()
+        with f.open("rb") as fh:
+            for block in iter(lambda: fh.read(1 << 20), b""):
+                h.update(block)
+        return h.hexdigest()
+
+    made: Dict[int, List[Path]] = {}
+    try:
+        for f in models.rglob("*"):
+            if f.is_file() and f.suffix.lower() not in _TEXT_SUFFIXES and f.stat().st_size >= min_bytes:
+                made.setdefault(f.stat().st_size, []).append(f)
+    except OSError:
+        return []
+    if not made:
+        return []
+    final_root = models.parent
+    found: List[str] = []
+    seen_hash: Dict[Path, str] = {}
+    try:
+        for f in candidate.rglob("*"):
+            if not f.is_file() or final_root in f.parents or f.is_symlink():
+                continue
+            try:
+                size = f.stat().st_size
+            except OSError:
+                continue
+            for g in made.get(size, []):
+                if g not in seen_hash:
+                    seen_hash[g] = digest(g)
+                if digest(f) == seen_hash[g]:
+                    found.append(f"{g.relative_to(final_root)} is a copy of {f.relative_to(candidate)}")
+                    break
+            if len(found) >= 8:
+                break
+    except OSError:
+        pass
+    return found
+
+
 def _run_window(case_dir: Path) -> Dict[str, Any]:
     """When this case was told to start and stop, and what it actually wrote.
 
@@ -2727,6 +2851,7 @@ def _run_window(case_dir: Path) -> Dict[str, Any]:
         text = control.read_text(errors="replace")
     except OSError:
         return window
+    start_from = None
     for key, field in (("startTime", "run_start_time"), ("endTime", "run_end_time")):
         # controlDict is a fixed OpenFOAM dictionary, not model output: this
         # reads a known keyword from a known file, it does not interpret prose.
@@ -2738,6 +2863,28 @@ def _run_window(case_dir: Path) -> Dict[str, Any]:
                 except ValueError:
                     pass
                 break
+    for line in text.splitlines():
+        parts = line.strip().rstrip(";").split()
+        if len(parts) == 2 and parts[0] == "startFrom":
+            start_from = parts[1]
+            break
+    window["start_from"] = start_from
+    # startTime is read only under `startFrom startTime`. Under latestTime the
+    # solver starts from whatever time folder is newest when it launches --
+    # the starter's converged 5000 on ph_codex_20260902_1806, where 59
+    # candidates read startTime 0 here and passed as cold starts. Where the
+    # run began cannot be recovered from the finished case, so it is reported
+    # unknown rather than as a time the run did not start from.
+    if start_from == "latestTime":
+        window["run_start_time"] = None
+    elif start_from == "firstTime":
+        times = []
+        for child in (case_dir.iterdir() if case_dir.is_dir() else []):
+            try:
+                times.append(float(child.name))
+            except ValueError:
+                continue
+        window["run_start_time"] = min(times) if times else window["run_start_time"]
     return window
 
 
@@ -3053,6 +3200,27 @@ def _install_model_into_case(
             control.write_text(text)
         except OSError as exc:
             return f"could not write controlDict: {exc}"
+
+    # The model's settings and fields go with it. Swapping the name alone
+    # left them behind: closure_20260826_codex's bradshaw_confirm_solverfit_b
+    # set b 0.525, its 32 evaluation cases ran the compiled-in 0.90 and scored
+    # what the 0.90 winner scored; and every model family needing a field the
+    # cases lacked (epsilon, nuTilda, v2, f, kl) failed at startup.
+    from cfd_langgraph import coeff_check, model_transfer
+    from cfd_langgraph.openfoam_version import find_installation
+
+    install = find_installation("")
+    bashrc = str(Path(install) / "etc" / "bashrc") if install else None
+    try:
+        model_transfer.copy_model_settings(source_case, target_case, bashrc)
+        _added, problems = model_transfer.add_missing_fields(source_case, target_case, bashrc)
+        model_transfer.add_missing_numerics(source_case, target_case, bashrc)
+        coeff_check.mirror_model_coeffs(target_case, bashrc)
+    except Exception as exc:  # noqa: BLE001
+        return f"could not carry the model's settings and fields to {target_case.name}: {exc}"
+    if problems:
+        return (f"{target_case.name} lacks field(s) the model solves for, and they could not be "
+                f"built from the candidate's case: " + "; ".join(problems))
     return None
 
 
@@ -13267,6 +13435,13 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 print(f"[oed] final test: {cand.name}'s pipeline did not run: "
                       f"{'; '.join(run.get('errors') or [])[:400]}", flush=True)
                 continue
+            copied = _models_copied_not_trained(cand, work / "models")
+            if copied:
+                attempt["ok"] = False
+                attempt["not_retrained"] = copied
+                print(f"[oed] final test: {cand.name} was not re-trained on the full training data: "
+                      f"{'; '.join(copied[:3])}", flush=True)
+                continue
             mv = _oedx.compute_metric_vector(
                 case_dir=work, bound_comparators=bound,
                 reference_file=(_reference_data_file(ref_files) if ref_files else cand),
@@ -14059,6 +14234,54 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             except Exception as exc:
                 score_error = f"metric evaluation raised {type(exc).__name__}: {exc}"
 
+        # A score read from a field this candidate did not compute is not its
+        # result. Scoring pins to the baseline's final time; a candidate whose
+        # folder still holds the starter's solved directory at that time, and
+        # whose own run went past it without writing there, is scored on the
+        # starter's field and reads as exactly baseline whatever its model
+        # does. On ph_codex_20260902_1806 iteration 40 ran 0 -> 6000 and was
+        # scored on the copied 5000 field (-1.5e-9%), and the next proposal
+        # was told the idea had failed; 59 hill candidates across five
+        # studies were recorded this way. The warm-start check further down
+        # never saw them: they started at 0.
+        if (execution_ok and score_value is not None and not case_dirs and not multi_case
+                and not surrogate and baseline.get("case_dir")):
+            _times_used = (metric_vector.get("times_used") or {}) if isinstance(metric_vector, dict) else {}
+            _t = _times_used.get(metric_name) if isinstance(_times_used, dict) else None
+            if _t is None and isinstance(_times_used, dict) and _times_used:
+                _t = next(iter(_times_used.values()))
+            _latest = _latest_solved_time(case_path)
+            try:
+                _went_past = _t is not None and _latest is not None and float(_latest) > float(_t)
+            except (TypeError, ValueError):
+                _went_past = False
+            if _went_past and _same_time_folder(case_path, Path(str(baseline["case_dir"])), float(_t)):
+                score_error = (
+                    f"Not scored: the field at t={float(_t):g}, the baseline's time that scoring "
+                    f"reads, is the baseline case's own field (every file identical), not one this "
+                    f"candidate computed; its run went on to t={_latest} without writing at "
+                    f"t={float(_t):g}. Score its own field with oed_score_candidate(..., "
+                    f"score_at_time={_latest}), or re-run it so that it writes its own t={float(_t):g} "
+                    f"(remove the copied time folders, or set the write times to include it).")
+                print(f"[oed] {candidate_path.name}: {score_error}", flush=True)
+                score_value = None
+        # Coefficients the case set where its solver never read them: the run
+        # used the compiled-in defaults, so the score is the defaults' and not
+        # this candidate's (kOmegaSSTLM in OpenFOAM 10 reads the RAS
+        # dictionary, not kOmegaSSTLMCoeffs). See cfd_langgraph.coeff_check.
+        if execution_ok and score_value is not None and not surrogate:
+            from cfd_langgraph import coeff_check
+            for _p in scored_paths:
+                try:
+                    _ignored = coeff_check.check_case(Path(_p))
+                except Exception:  # noqa: BLE001
+                    _ignored = None
+                if _ignored:
+                    score_error = (f"Not scored ({Path(_p).name}): {_ignored}"
+                                   if multi_case else f"Not scored: {_ignored}")
+                    print(f"[oed] {candidate_path.name}: {score_error}", flush=True)
+                    score_value = None
+                    break
         baseline_value = baseline.get("value")
         baseline_direction = str(baseline.get("direction", score_direction))
         baseline_verified = bool(baseline.get("verified")) and baseline_value is not None
@@ -14174,6 +14397,19 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             # (sd7003lm_trial_1, sd7003_relax_test).
             if not unsettled:
                 decision = _read_json(case_path / "start_decision.json") or {}
+                # Every run of this group continues the settled flow; one whose
+                # 0/ no longer holds it restarted from rest (potentialFoam and
+                # the like) and is scored against a baseline run another way.
+                # On the SD7003 studies stock LM restarted that way scored
+                # 16-46% "better" than the baseline with no model change at all.
+                replaced = _reinitialised_settled_fields(case_path, decision)
+                if replaced:
+                    unsettled = (
+                        f"This case's 0/{', 0/'.join(replaced)} is no longer the settled flow every "
+                        f"run of this study continues from: it was reinitialised (potentialFoam, "
+                        f"setFields, mapFields or fresh fields), so the run started from rest while "
+                        f"the baseline continued the settled flow, and the two scores measure "
+                        f"different things. Re-run it from the starter's 0/ as given.")
                 run_length = decision.get("run_length")
                 latest = _latest_solved_time(case_path)
                 try:
