@@ -100,6 +100,10 @@ else:
         check("a value already at the RAS level is left alone", r.get("stdout", "").strip() == "0.9", r)
         r = sb.run_bash("true", cwd=str(case))
         check("nothing is copied twice", not r.get("coefficients_note"), r)
+        from cfd_langgraph.manager import tools as T
+
+        ran = T._coefficients_run(case)
+        check("the record reads the values the case runs with", ran.get("a1") == "0.15" and ran.get("b1") == "0.9", ran)
 
         print("== 3. a serial launch from a script, after the script rewrote the file")
         script = case / "sweep.sh"

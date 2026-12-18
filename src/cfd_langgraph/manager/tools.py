@@ -1070,6 +1070,48 @@ def _refinement_track_record(history: List[Dict[str, Any]]) -> str:
     )
 
 
+def _coefficients_run(case_dir: Path) -> Dict[str, str]:
+    """The model settings a case ran with: every scalar entry of its
+    RAS/LES ``<model>Coeffs`` block and of the RAS/LES dictionary itself
+    (model selection and switches aside), read with foamDictionary."""
+    from cfd_langgraph import model_transfer as mt
+    from cfd_langgraph.openfoam_version import find_installation
+
+    install = find_installation("")
+    bashrc = str(Path(install) / "etc" / "bashrc") if install else None
+    try:
+        where = mt._model_dict(case_dir, bashrc)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not where:
+        return {}
+    rel, top = where
+    out: Dict[str, str] = {}
+
+    def scalars(entry: str) -> None:
+        rc, keys = mt._fd([rel, "-entry", entry, "-keywords"], bashrc, case_dir)
+        if rc != 0:
+            return
+        for key in keys.split():
+            if key in mt._NOT_SETTINGS or key in out:
+                continue
+            rc, value = mt._fd([rel, "-entry", f"{entry}/{key}", "-value"], bashrc, case_dir)
+            value = " ".join(value.split())
+            if rc == 0 and value and "{" not in value:
+                out[key] = value
+
+    rc, model = 1, ""
+    for key in mt._MODEL_KEYS:
+        rc, model = mt._fd([rel, "-entry", f"{top}/{key}", "-value"], bashrc, case_dir)
+        model = model.strip() if rc == 0 else ""
+        if model:
+            break
+    if model:
+        scalars(f"{top}/{model}Coeffs")
+    scalars(top)
+    return out
+
+
 def _runtime_coefficients(case_dir: Path) -> List[str]:
     """Coefficient names a compiled model exposes through its coeffDict.
 
@@ -2816,6 +2858,42 @@ def _models_copied_not_trained(candidate: Path, models: Path, min_bytes: int = 4
     except OSError:
         pass
     return found
+
+
+def _screening_reference(best_dir: Path, seeds: List[int], score_on) -> Optional[float]:
+    """The best full-seed candidate's score on ``seeds`` only: what a new
+    candidate's screening score is compared with. Taken from the best's own
+    screening when it was screened on the same seeds, else computed once from
+    its trained models (``score_on(best_dir, seeds)``) and kept in
+    <best>/screening_reference.json."""
+    record = _read_json(best_dir / "candidate_record.json") or {}
+    own = record.get("screening") or {}
+    if sorted(own.get("seeds") or []) == sorted(seeds) and isinstance(own.get("value"), (int, float)) \
+            and math.isfinite(own["value"]):
+        return float(own["value"])
+    cache_path = best_dir / "screening_reference.json"
+    cache = _read_json(cache_path) or {}
+    key = ",".join(str(s) for s in sorted(seeds))
+    if isinstance(cache.get(key), (int, float)):
+        return float(cache[key])
+    try:
+        value = score_on(best_dir, list(seeds))
+    except Exception:  # noqa: BLE001
+        value = None
+    if value is not None:
+        cache[key] = value
+        _write_json(cache_path, cache)
+    return value
+
+
+def _effectively_infinite(value: Any) -> bool:
+    """Non-finite, or so large it can only be a stand-in for infinity (a
+    scorer that must print a number writes sys.float_info.max)."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return not math.isfinite(v) or abs(v) >= 1e300
 
 
 def _run_window(case_dir: Path) -> Dict[str, Any]:
@@ -9852,6 +9930,22 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 "candidate execution is blocked."
             )
             return result
+        if _effectively_infinite(result["baseline_score"]):
+            # A metric that scores the baseline as infinite (or as the largest
+            # float, which is how a scorer writes infinity as a number) gives
+            # every candidate an "improvement" and every status PROCEED: the
+            # three codex_sol56_none PALMO runs recorded 1.798e308 because the
+            # metric charged its single unseeded baseline an infinite seed-count
+            # penalty, and all 145 entries came back PROCEED.
+            result["error"] = (
+                f"The primary metric {result.get('primary_metric')!r} scores the baseline as "
+                f"{result['baseline_score']!r}: infinite, so no candidate can be compared with it. "
+                "Usually a penalty the metric applies to a result like the baseline's (one run, "
+                "no seeds, a missing file). Define the metric so the baseline gets a finite value "
+                "-- for a seed-count requirement, compute it over the seeds present -- then run "
+                "setup again. Candidate execution is blocked."
+            )
+            return result
 
         primary_spec = next(
             (s for s in _metric_specs(disc_dir) if str(s.get("name")) == str(result.get("primary_metric", ""))),
@@ -10229,6 +10323,16 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             else:
                 elite = sel.get("elite") or {}
                 formula = str(elite.get("formula") or elite.get("model_description") or "")[:500]
+                # The values its score came from, which need not be the ones its
+                # description names: the builder may fit them. On the Qwen hill
+                # run the parent was described with c1=1.0, k=5.0 and scored at
+                # c1=-7.5, k=0.85; 58 of 59 later re-uses took the positive c1
+                # and all 63 were worse than baseline.
+                ran_with = elite.get("coefficients_run")
+                if isinstance(ran_with, dict) and ran_with and formula:
+                    formula += (" [It was scored with these values, read from its case -- these, not "
+                                "any numbers in the description, produced its score: "
+                                + ", ".join(f"{k} = {v}" for k, v in list(ran_with.items())[:16]) + "]")
                 elite_strategy = str(sel.get("strategy") or "").strip()
 
                 if sel.get("action") == "widen" and not elite:
@@ -13995,6 +14099,25 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             all_seeds = [int(s) for s in full_spec.get("seeds") or []]
             screen = _pc.screen_seeds(full_spec)
             seeds_scored = all_seeds
+            def screen_value_of(cand: Path, seeds: List[int]) -> Optional[float]:
+                """``cand``'s score on ``seeds`` alone, from its own trained models."""
+                doc = _run_candidate_pipeline(
+                    cand, validation, seeds=seeds,
+                    out=cand / "framework_scored" / "screening_reference" / "predictions")
+                if not (doc.get("ok") and _oedx is not None and bound):
+                    return None
+                try:
+                    mv = _oedx.compute_metric_vector(
+                        case_dir=Path(doc["case_dir"]), bound_comparators=bound,
+                        reference_file=(_reference_data_file(ref_files) if ref_files else cand),
+                        output_dir=validation["scores"] / cand.name / "screening_reference",
+                        scorer_view=validation.get("scorer_view"), metric_specs=specs,
+                        baseline_final_time=score_at_time)
+                    raw = (mv.get("metrics") or {}).get(str(baseline.get("metric", "")))
+                    return float(raw) if raw is not None and math.isfinite(float(raw)) else None
+                except Exception:  # noqa: BLE001
+                    return None
+
             if len(screen) < len(all_seeds):
                 pipeline_doc = _run_candidate_pipeline(candidate_path, validation, seeds=screen)
                 screen_value: Optional[float] = None
@@ -14012,20 +14135,34 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                         print(f"[oed] {candidate_path.name}: screening score failed ({exc}); "
                               "training its other seeds to score it in full", flush=True)
                 best_full: Optional[float] = None
+                best_dir: Optional[Path] = None
                 for h in _read_json(disc_dir / "history.json") or []:
                     v = (h.get("score") or {}).get("value")
                     if (h.get("valid_case") and not h.get("screened_only")
                             and isinstance(v, (int, float)) and math.isfinite(v)):
-                        best_full = v if best_full is None else (
-                            min(best_full, v) if score_direction == "min" else max(best_full, v))
+                        better = best_full is None or (v < best_full if score_direction == "min" else v > best_full)
+                        if better:
+                            best_full = v
+                            folder = h.get("candidate_dir") or h.get("case_dir")
+                            best_dir = Path(str(folder)) if folder else None
+                # Like with like: the best's score on these same screening seeds,
+                # not on all of them. A scorer that charges for missing seeds or
+                # rewards averaging more of them puts every screening score
+                # outside a margin around an all-seed score: on the AirfRANS
+                # rerun a penalty of 2 for fewer than 5 seeds kept 49
+                # candidates at exactly 2.0 against a cutoff of 1.954, and 33
+                # better than the incumbent on equal seeds were never promoted.
+                reference = _screening_reference(best_dir, screen, screen_value_of) if best_dir else None
+                compare_to = reference if reference is not None else best_full
                 try:
                     margin = float(os.environ.get("CFD_SCIENTIST_SCREEN_MARGIN") or 0.05)
                 except ValueError:
                     margin = 0.05
-                competitive = (screen_value is None or best_full is None or (
-                    screen_value <= best_full + margin * abs(best_full) if score_direction == "min"
-                    else screen_value >= best_full - margin * abs(best_full)))
+                competitive = (screen_value is None or compare_to is None or (
+                    screen_value <= compare_to + margin * abs(compare_to) if score_direction == "min"
+                    else screen_value >= compare_to - margin * abs(compare_to)))
                 screening = {"seeds": screen, "value": screen_value, "best_full_seed_value": best_full,
+                             "best_on_screening_seeds": reference,
                              "margin": margin, "promoted": bool(pipeline_doc.get("ok") and competitive)}
                 rest = [s for s in all_seeds if s not in screen]
                 if pipeline_doc.get("ok") and competitive:
@@ -14284,7 +14421,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     break
         baseline_value = baseline.get("value")
         baseline_direction = str(baseline.get("direction", score_direction))
-        baseline_verified = bool(baseline.get("verified")) and baseline_value is not None
+        baseline_verified = (bool(baseline.get("verified")) and baseline_value is not None
+                             and not _effectively_infinite(baseline_value))
         valid_case = execution_ok and score_value is not None and baseline_verified
         target_pct = float(config.get("target_improvement_pct", 0.0) or 0.0)
         improvement: Optional[float] = None
@@ -14506,6 +14644,11 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             "search_action": proposal.get("search_action"),
             "lineage_id": proposal.get("lineage_id"),
             "parameters": proposal.get("parameters") or {},
+            # What the scored case actually ran with (its model's Coeffs and
+            # RAS-level settings), which a builder that fits may have changed
+            # from ``parameters``. Shown to the proposer with the parent.
+            "coefficients_run": (_coefficients_run(case_path)
+                                 if not surrogate and not multi_case else None),
             "model_name_to_reuse": proposal.get("model_name_to_reuse", ""),
             "model_description": model_description,
             "variant_name": variant_slug,

@@ -249,6 +249,15 @@ def _failed(res: Dict[str, Any]) -> bool:
     return bool(res.get("error")) or bool(res.get("timeout")) or res.get("rc", 0) != 0
 
 
+def timing_repeats() -> int:
+    """How many times predict.sh is run to time it when the scorer reads the
+    time (the fastest counts): CFD_SCIENTIST_TIMING_REPEATS, default 3."""
+    try:
+        return max(1, int(os.environ.get("CFD_SCIENTIST_TIMING_REPEATS") or 3))
+    except ValueError:
+        return 3
+
+
 def run_predictions(*, sandbox: Any, run_dir: Path, spec: Dict[str, Any], models_root: Path,
                     out_dir: Path, timeout_s: int = 7200) -> Dict[str, Any]:
     """predict.sh for every seed and set, each timed and each in a fresh folder;
@@ -283,6 +292,26 @@ def run_predictions(*, sandbox: Any, run_dir: Path, spec: Dict[str, Any], models
                 if (scratch / w).is_file():
                     os.replace(scratch / w, out_dir / w)
             shutil.rmtree(scratch, ignore_errors=True)
+            # A scorer that reads the prediction time gets the fastest of a few
+            # runs, not one run's: a single timing carries whatever else the
+            # machine was doing, and on airfrans_codex_20261009 two
+            # bit-identical prediction sets scored 1.4% apart on time alone --
+            # more than the margin the headline won by. Each repeat writes to
+            # its own folder (a different command, so the sandbox runs it
+            # again) and its files are discarded.
+            if spec.get("timing") and not absent and not _failed(res):
+                for k in range(1, timing_repeats()):
+                    again = out_dir / f".run_seed{seed}_{s['name']}_repeat{k}"
+                    again.mkdir(parents=True)
+                    cmd = f"bash {predict} {seed} {Path(models_root) / f'seed{seed}'} {again} {s['name']}"
+                    t0 = time.monotonic()
+                    rerun = sandbox.run_bash(cmd, cwd=str(run_dir), timeout=timeout_s)
+                    t = time.monotonic() - t0
+                    if not _failed(rerun) and not rerun.get("not_rerun") \
+                            and all((again / w).is_file() for w in wanted):
+                        took = min(took, t)
+                    shutil.rmtree(again, ignore_errors=True)
+                runs[-1]["seconds_timed"] = round(took, 3)
             seconds[s["name"]] = took
         timing = spec.get("timing")
         if timing:

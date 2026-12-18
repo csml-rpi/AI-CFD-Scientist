@@ -71,6 +71,11 @@ with tempfile.TemporaryDirectory(dir=ROOT / ".cache") as tmp:
     check("freshly trained weights and copied settings files are not",
           T._models_copied_not_trained(c, c / "final_test" / "models") == [])
 
+print("== 4. a baseline scored as infinite")
+check("the largest float counts as infinite (codex_sol56_none PALMO baselines)",
+      T._effectively_infinite(1.7976931348623157e308) and T._effectively_infinite(float("inf")))
+check("an ordinary baseline does not", not T._effectively_infinite(235.8) and not T._effectively_infinite(None))
+
 print()
 print("FAILURES:", FAILURES if FAILURES else "none")
 sys.exit(1 if FAILURES else 0)

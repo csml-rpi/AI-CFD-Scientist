@@ -321,6 +321,9 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
 
     doc = pipeline_run(cand, str(view["candidate_manifest"]), cand / "framework_scored" / "predictions")
     check("predict.sh ran for every seed and set", doc.get("ok") and len(doc["prediction"]["runs"]) == 6, doc)
+    check("each timed run is the fastest of its repeats",
+          all(r.get("seconds_timed") is not None and r["seconds_timed"] <= r["seconds"]
+              for r in doc["prediction"]["runs"]), doc["prediction"]["runs"])
     timing = json.loads((cand / "framework_scored" / "predictions" / "timing_seed1.json").read_text())
     check("the framework wrote the timing file from measured times",
           timing["test_inference_s"] > 0 and "timed by the framework" in timing["hardware"], timing)
@@ -427,7 +430,14 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
     print("== 8b. screening: scored on two seeds, the third trained only when it comes near the best")
     os.environ["CFD_SCIENTIST_SCREEN_SEEDS"] = "2"
     screened = {}
-    for name, best_in_history in (("cand_c", None), ("cand_d", 1e-9)):
+    # The best's score on the screening seeds is what a screening score is
+    # compared with (tools._screening_reference); written here so the faked
+    # best is consistent. cand_e: the best's all-seed score is far below, but
+    # on the same two seeds it scores 2.10, so a 2.16 is within 5% and goes on.
+    for name, best_in_history, best_on_screen in (("cand_c", None, None), ("cand_d", 1e-9, 1e-9),
+                                                  ("cand_e", 1e-9, 2.10)):
+        (cand / "screening_reference.json").write_text(json.dumps({} if best_on_screen is None
+                                                                  else {"0,1": best_on_screen}))
         c = disc / name
         make_candidate(c, starter)
         sbc = Sandbox(run_dir=c, starter_case=starter, wm_project_dir=None, starter_root=starter)
@@ -453,6 +463,11 @@ with (tempfile.TemporaryDirectory() if not os.environ.get("KEEP_TMP") else __imp
           r.get("ok") and r.get("seeds_scored") == [0, 1] and r.get("screened_only")
           and not (c / "pipeline" / "models" / "seed2").exists(),
           {k: r.get(k) for k in ("seeds_scored", "screening", "screening_note")})
+    c, r = screened["cand_e"]
+    check("one near the best on equal seeds is promoted, though far from the best's all-seed score",
+          r.get("ok") and r.get("seeds_scored") == [0, 1, 2] and not r.get("screened_only"),
+          {k: r.get(k) for k in ("seeds_scored", "screening")})
+    (cand / "screening_reference.json").unlink(missing_ok=True)
     del os.environ["CFD_SCIENTIST_SCREEN_SEEDS"]
 
     (disc / "history.json").write_text(json.dumps([{
