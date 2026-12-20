@@ -10584,11 +10584,10 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 if tried_lines else ""
             )
             + (
-                "APPROVED DIRECTIONS — these came from this study's own literature-grounded "
-                "hypothesis stage: generated against the retrieved papers, critiqued for "
-                "physical plausibility and implementability, and approved by a human. Prefer "
-                "an untried one of these over inventing a family from scratch; they are "
-                "already vetted for this exact case. Skip any whose idea appears in the "
+                "DIRECTIONS FROM THE LITERATURE STAGE — this study's hypothesis stage "
+                "generated these against the retrieved papers. They are one source of ideas, "
+                "not a preference: a mechanism of your own, including one not reported in "
+                "the literature, is equally welcome. Skip any whose idea appears in the "
                 "already-evaluated list above.\n"
                 + "\n".join(
                     f"  - {d['name']}: {d['detail']}" if d["detail"] else f"  - {d['name']}"

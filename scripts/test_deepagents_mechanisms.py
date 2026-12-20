@@ -1256,9 +1256,9 @@ def test_oed_search_is_seeded_from_the_approved_hypotheses() -> None:
         check("empty entries are dropped", all(d["name"] or d["detail"] for d in directions))
 
     source = Path("src/cfd_langgraph/manager/tools.py").read_text(encoding="utf-8")
-    block = source[source.index("APPROVED DIRECTIONS"):][:700]
-    check("they reach the proposer prompt", "literature-grounded" in block)
-    check("and are preferred over inventing from scratch", "over inventing a family from scratch" in block)
+    block = source[source.index("DIRECTIONS FROM THE LITERATURE STAGE"):][:700]
+    check("they reach the proposer prompt", "hypothesis stage" in block)
+    check("and are not preferred over the proposer's own ideas", "not a preference" in block)
     check("already-tried ones are excluded", "already-evaluated list above" in block)
 
 
