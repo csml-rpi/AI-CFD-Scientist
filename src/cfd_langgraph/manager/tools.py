@@ -582,6 +582,11 @@ def _approved_hypothesis_directions(out_dir: Path) -> List[Dict[str, str]]:
     unused on disk — including the APG production-damping idea whose family
     turned out to be the best result of the run.
     """
+    # Experiment switch (novelty test): with CFD_SCIENTIST_HIDE_LIT_DIRECTIONS=1
+    # the proposer never sees these, so every candidate comes from its own
+    # reasoning and the results so far. Off by default.
+    if os.environ.get("CFD_SCIENTIST_HIDE_LIT_DIRECTIONS", "").strip() == "1":
+        return []
     approved = _read_json(out_dir / "hypotheses_approved.json") or {}
     directions: List[Dict[str, str]] = []
     for hypothesis in approved.get("approved_hypotheses", []) or []:
