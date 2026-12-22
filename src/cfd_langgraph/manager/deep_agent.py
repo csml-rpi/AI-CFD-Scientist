@@ -480,12 +480,16 @@ def build_impl_progress_middleware(out_dir: Path) -> Any:
     impl_continue, every result carries the pending step (from the files on
     disk, as impl_status computes it); ``_IMPL_NO_PROGRESS_REFUSE`` calls later,
     every other tool is refused with that step until a pipeline call is made.
-    Other kinds of study are untouched."""
+    Other kinds of study are untouched, and so is one exposed to solver code
+    nobody reviewed: every impl_ tool is refused there (case_sandbox), so the
+    step named could not be taken."""
     import json as _json
     import threading
 
     from langchain.agents.middleware import AgentMiddleware
     from langchain_core.messages import ToolMessage
+
+    from cfd_langgraph import case_sandbox
 
     from .tools import impl_next_step
 
@@ -511,7 +515,9 @@ def build_impl_progress_middleware(out_dir: Path) -> Any:
         """None to run the call as asked, a note to add to its result, or a
         refusal ToolMessage."""
         name = str((request.tool_call or {}).get("name") or "")
-        if not _implementation():
+        # Exposed first: the mode's file, which a script still running may have
+        # replaced by a pipe, is then not read.
+        if case_sandbox.exposed(out_dir) or not _implementation():
             return None
         with lock:
             if name in _IMPL_PIPELINE_TOOLS:

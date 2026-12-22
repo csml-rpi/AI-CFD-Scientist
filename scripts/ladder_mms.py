@@ -209,9 +209,15 @@ def run_mms(solver: str, openfoam_path: str, work_dir: Path, meshes: Sequence[in
     ``source_scale`` other than 1, or a ``source_diffusivity`` other than
     the solver's own, makes the source for a different equation than the one
     the solver solves; the tests use them to show that the check catches a
-    solver whose equation is not the one claimed."""
+    solver whose equation is not the one claimed. Its programs run on the
+    host, so it is refused in a folder of a study exposed to solver code
+    nobody reviewed (cfd_langgraph.case_sandbox)."""
+    from cfd_langgraph import case_sandbox
     from cfd_langgraph.foam_native.openfoam_env import resolve_openfoam_env
 
+    why = case_sandbox.marked(Path(work_dir))
+    if why:
+        raise case_sandbox.Refused(f"the accuracy check does not run there: {why}")
     if solver not in CONVECTS:
         velocity = (0.0, 0.0)
     claimed = diffusivity if source_diffusivity is None else source_diffusivity
