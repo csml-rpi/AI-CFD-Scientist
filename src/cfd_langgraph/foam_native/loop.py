@@ -4025,7 +4025,7 @@ def _parallel_own_allrun(case_dir: Path) -> bool:
     refined olaFlow level of 292,656 cells ran serially for hours under the
     starter's own Allrun, its case set up for 4 ranks
     (shelf_demo_olaflow_20261011_1242). Returns whether it changed the script."""
-    from .allrun import script_ranks
+    from .allrun import SAVED_TIMES, script_ranks
 
     allrun, ranks = case_dir / "Allrun", script_ranks(case_dir)
     solver = _read_solver_from_control_dict(case_dir)
@@ -4041,13 +4041,15 @@ def _parallel_own_allrun(case_dir: Path) -> bool:
         if helper:
             lines[i] = "\n".join(["runApplication decomposePar -force",
                                   "runParallel " + " ".join(words[1:]),
-                                  "runApplication reconstructPar"])
+                                  SAVED_TIMES,
+                                  "runApplication reconstructPar $rtimes"])
         else:
             rest = " ".join(words[1:])
             lines[i] = "\n".join([
                 "decomposePar -force > log.decomposePar 2>&1",
                 f"mpirun -np {ranks} {solver} -parallel {rest}".rstrip(),
-                "reconstructPar > log.reconstructPar 2>&1",
+                SAVED_TIMES,
+                "reconstructPar $rtimes > log.reconstructPar 2>&1",
             ])
         changed = True
     if changed:
@@ -4812,10 +4814,13 @@ def extend_run(
     parallel = (case_dir / "system" / "decomposeParDict").is_file() and any(case_dir.glob("processor*"))
     lines = ["#!/bin/sh", 'cd "${0%/*}" || exit 1', '. "$WM_PROJECT_DIR/bin/tools/RunFunctions"', ""]
     if parallel:
+        from .allrun import SAVED_TIMES
+
         lines += ["rm -rf processor*",
                   "runApplication -o decomposePar -force -latestTime",
                   f"runParallel -o {solver}",
-                  "runApplication -o reconstructPar -newTimes"]
+                  SAVED_TIMES,
+                  "runApplication -o reconstructPar -newTimes $rtimes"]
     else:
         lines += [f"runApplication -o {solver}"]
     script = case_dir / "Allrun.extend"

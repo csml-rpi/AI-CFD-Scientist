@@ -303,9 +303,21 @@ def _script_solve(runtime: Dict[str, Any], np: int) -> List[str]:
         "if [ -d processor0 ]; then rflag=''; "
         "if foamDictionary -entry ddtSchemes/default -value system/fvSchemes 2>/dev/null "
         "| grep -q steadyState; then rflag='-latestTime'; fi; "
+        "[ -n \"$rflag\" ] || { " + SAVED_TIMES + "; rflag=\"$rtimes\"; }; "
         "runApplication reconstructPar $rflag || "
         "echo 'reconstructPar had nothing to reconstruct (see log.reconstructPar)'; fi",
     ]
+
+
+# Shell: $rtimes selects for reconstructPar the times the solver itself saved,
+# the ones holding a uniform/ folder. A function object writing one field every
+# step makes a folder per step: a Courant number output left 10,000 of them for
+# 10 saved times, and putting all of them back together would have taken about 8
+# hours after a 13-minute solve (gemma4_test_20261224, Re_400/refined_5).
+# Empty, so every time is taken, when no folder has one.
+SAVED_TIMES = (
+    'rtimes=$(for d in processor0/[0-9]*; do [ -d "$d/uniform" ] && echo "${d#processor0/}"; done '
+    '| paste -sd, -); [ -z "$rtimes" ] || rtimes="-time $rtimes"')
 
 
 # MPI ranks a generated Allrun gives a case: one per CELLS_PER_PROC cells, at most
@@ -366,7 +378,8 @@ def build_mesh_and_solve_allrun(case_solver: str, *, max_procs: int = MAX_PROCS,
         "EOF",
         "    runApplication decomposePar -force",
         f"    runParallel {solver}",
-        "    runApplication reconstructPar",
+        "    " + SAVED_TIMES,
+        "    runApplication reconstructPar $rtimes",
         "else",
         f"    runApplication {solver}",
         "fi",
