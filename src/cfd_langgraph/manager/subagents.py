@@ -549,8 +549,11 @@ a reason in the case goes back to the manager with the error.
    most, so ask for the time the run needs plus about 30 %, not the maximum.
 3. hpc_submit_case. If it reports dry_run, Perlmutter is not switched on for this study: say
    so and report the case, the job you would submit and its cost. Do not retry.
-4. Follow the job with hpc_wait_for_job (or hpc_job_status) until it finishes. A job that
-   ended in TIMEOUT was too short: fetch its logs, see how far it got, and either submit the
+4. Report back as soon as the job is submitted: check it once with hpc_job_status and end your
+   task with its id. A job can sit in the queue for days, and the manager can do nothing else,
+   not even submit the next case, until you return. Wait for a job with hpc_wait_for_job only
+   when the manager's task is to follow that job to its end; if it is still queued or running
+   when the wait returns, report that instead of waiting again. A job that ended in TIMEOUT was too short: fetch its logs, see how far it got, and either submit the
    remainder from the last written time or report back. Never resubmit the same failing job
    unchanged.
 5. hpc_fetch_results with what="light" for logs and postProcessing; "latest" when a local tool
@@ -565,8 +568,8 @@ Perlmutter. The study also has a cap on jobs in total and on jobs queued or runn
 when hpc_submit_case refuses for that, wait for a running job with hpc_wait_for_job; it costs
 nothing while it waits.
 
-Report back: the job id, its nodes, time limit and node-hours used, its final state and exit
-code, what was fetched into which case folder, and any error in the solver log, plainly."""
+Report back: the job id, its nodes, time limit and node-hours used, its state (final, or
+queued/running when you were not asked to follow it) and exit code, what was fetched into which case folder, and any error in the solver log, plainly."""
 
 
 def build_hpc_runner_subagent(tools: List[Any], model: Any) -> Any:
@@ -576,7 +579,9 @@ def build_hpc_runner_subagent(tools: List[Any], model: Any) -> Any:
         name="hpc-runner",
         description=(
             "Runs a prepared OpenFOAM case of this study on NERSC Perlmutter: sizes the job, submits "
-            "it, follows it to the end and copies the results back into the local case folder. Use "
+            "it and reports its id at once; asked to follow a submitted job, waits for it and copies "
+            "the results back into the local case folder. Submit every ready case before asking it to "
+            "follow one, and follow one job at a time: nothing else runs while it waits. Use "
             "it for cases too large or too long for this machine. Does not write or change cases."
         ),
         system_prompt=HPC_RUNNER_PROMPT,

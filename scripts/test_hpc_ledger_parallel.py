@@ -14,6 +14,7 @@ ledger and their hours were not counted against the study's cap.
 
 6. The file check refuses a coded function object but not the word "encoded",
    and the framework's own notes are neither checked nor uploaded.
+7. A link to a file of the same case is uploaded; one leading out is refused.
 
 Nothing here reaches Perlmutter. Run: python scripts/test_hpc_ledger_parallel.py
 """
@@ -147,3 +148,19 @@ with tempfile.TemporaryDirectory() as tmp:
     for bad in ("type coded;", "type codedFixedValue;", "x #calc 1;", "{codeStream", " " * (4 * 1024 * 1024 - 3) + "coded"):
         (case / "system" / "notes").write_text(bad)
         check(P.check_case_files(case, False) != "", f"refused: {bad.strip()}")
+
+    (case / "system" / "notes").unlink()
+    (case / "constant" / "polyMesh").mkdir(parents=True)
+    (case / "constant" / "polyMesh" / "points").write_text("()")
+    (case / "sub" / "constant").mkdir(parents=True)
+    link = case / "sub" / "constant" / "polyMesh"
+    link.symlink_to("../../constant/polyMesh")
+    dest = Path(tmp) / "unpacked"
+    with tarfile.open(fileobj=io.BytesIO(P.pack_case(case))) as tf:
+        tf.extractall(dest, filter="data")
+    check(P.check_case_files(case, False) == "" and (dest / "case/sub/constant/polyMesh/points").read_text() == "()",
+          "a shared mesh arrives through its link")
+    for target in ("../../../other", str(case / "constant" / "polyMesh"), "missing"):
+        link.unlink()
+        link.symlink_to(target)
+        check("outside" in P.check_case_files(case, False), f"refused link to {Path(target).name} ({'absolute' if target[0] == '/' else 'relative'})")

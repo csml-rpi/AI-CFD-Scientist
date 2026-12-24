@@ -209,7 +209,13 @@ def check_case_files(case_dir: Path, decomposed: bool) -> str:
             path = Path(root) / name
             rel = path.relative_to(case_dir)
             if path.is_symlink():
-                return f"{rel} is a symbolic link; copy the file into the case instead"
+                # A link within the case (a sub-case sharing the mesh) arrives
+                # as it is and still points at its file there. Refusing it kept
+                # the SST start of pitching_wing_rans_vs_iddes_20261214 unsent.
+                inside = path.exists() and path.resolve().is_relative_to(Path(case_dir).resolve())
+                if inside and not os.path.isabs(os.readlink(path)):
+                    continue
+                return f"{rel} is a symbolic link to outside the case; copy the file into the case instead"
             if name in dirs or (Path(root) == Path(case_dir) and name in _OWN_NOTES):
                 continue
             if name.lower().endswith(BINARY_SUFFIXES):
