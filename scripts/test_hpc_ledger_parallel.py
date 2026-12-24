@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""The Perlmutter job ledger keeps every job when submits and checks overlap.
+
+Jobs submitted side by side on pitching_wing_rans_vs_iddes_20261214 each wrote
+back a job list read before their upload, so five jobs vanished from the
+ledger and their hours were not counted against the study's cap.
+
+1. Six submits at once: all six are recorded.
+2. Side-by-side submits cannot together pass the node-hour cap.
+3. A status check that overlaps a submit does not erase the new job.
+4. A failed submit gives its hours back.
+5. A job on Perlmutter that the ledger lacks is added, with its hours; one
+   whose submitting process died is found the same way.
+
+Nothing here reaches Perlmutter. Run: python scripts/test_hpc_ledger_parallel.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace as NS
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+from cfd_langgraph.hpc import perlmutter as P  # noqa: E402
+
+os.environ.update(CFD_HPC_ALLOW_SUBMIT="1", CFD_HPC_ACCOUNT="m0", CFD_HPC_REMOTE_ROOT="/r",
+                  CFD_HPC_MAX_NODE_HOURS="100", CFD_HPC_MAX_JOBS="30", CFD_HPC_MAX_ACTIVE_JOBS="10")
+
+
+class Fake:
+    def __init__(self):
+        self.jobs, self.lock, self.next, self.fail = {}, threading.Lock(), 100, False
+
+    def submit_job(self, script):
+        with self.lock:
+            if self.fail:
+                raise RuntimeError("API down")
+            self.next += 1
+            folder = next(l.split()[2] for l in script.splitlines() if l.startswith("#SBATCH -D"))
+            self.jobs[str(self.next)] = ["PENDING", "0", folder]
+            return NS(jobid=self.next)
+
+    def run(self, cmd):
+        time.sleep(0.05)
+        with self.lock:
+            if cmd.startswith("ls -d"):
+                return 0, "==\n" + "".join(f"{i}|n|{s}|{e}|4|1024|regular_1|60|t|{f}\n" for i, (s, e, f) in self.jobs.items())
+            if "ElapsedRaw,NNodes,ExitCode" in cmd:
+                i = cmd.split()[2]
+                s, e, _ = self.jobs[i]
+                return 0, f"{i}|{s}|x|{e}|4|0:0|\n"
+            if cmd.startswith("sacct"):
+                return 0, "".join(f"{i}|{s}|{e}|4\n" for i, (s, e, _) in self.jobs.items())
+        return 0, ""
+
+
+def setup(tmp, name):
+    fake = Fake()
+
+    @contextmanager
+    def connect(cfg):
+        yield NS(user=lambda: NS(projects=lambda: [NS(repo_name="m0")])), fake
+
+    P.connect, P.run_remote = connect, lambda pm, cmd: pm.run(cmd)
+    P.upload_bytes = lambda *a: time.sleep(0.2)
+    out = Path(tmp) / name
+    case = out / "case"
+    (case / "system").mkdir(parents=True)
+    (case / "system" / "controlDict").write_text("application pimpleFoam;\n")
+    return fake, out, case
+
+
+def submit(out, case, i, limit="01:00:00"):
+    return P.submit_case(out, case, nodes=4, time_limit=limit, commands="checkMesh > log.checkMesh", label=f"j{i}")
+
+
+def check(ok, what):
+    print(("ok   " if ok else "FAIL ") + what)
+    if not ok:
+        sys.exit(1)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    fake, out, case = setup(tmp, "a")
+    with ThreadPoolExecutor(6) as ex:
+        res = list(ex.map(lambda i: submit(out, case, i), range(6)))
+    check(all(r["ok"] for r in res) and {j["job_id"] for j in P.load_jobs(out)} == set(fake.jobs)
+          and len(P.load_jobs(out)) == 6, "six parallel submits are all recorded once")
+
+    fake, out, case = setup(tmp, "b")
+    with ThreadPoolExecutor(5) as ex:
+        res = list(ex.map(lambda i: submit(out, case, i, "10:00:00"), range(5)))
+    check(sum(r["ok"] for r in res) == 2 and P.charged_node_hours(P.load_jobs(out)) == 80,
+          "parallel 40 node-hour submits stop at the 100 cap")
+
+    fake, out, case = setup(tmp, "c")
+    first = submit(out, case, 0)["job_id"]
+    fake.jobs[first][:2] = ["COMPLETED", "1800"]
+    with ThreadPoolExecutor(5) as ex:
+        s = ex.submit(submit, out, case, 1)
+        for _ in range(4):
+            list(ex.map(lambda _: P.job_status(out, first), range(4)))
+        s = s.result()
+    led = {j["job_id"]: j for j in P.load_jobs(out)}
+    check(s["ok"] and s["job_id"] in led and led[first]["used_node_hours"] == 2.0,
+          "status checks during a submit keep both jobs")
+
+    fake.fail = True
+    before = P.charged_node_hours(P.load_jobs(out))
+    try:
+        submit(out, case, 2)
+        raised = False
+    except RuntimeError:
+        raised = True
+    check(raised and P.charged_node_hours(P.load_jobs(out)) == before, "a failed submit gives its hours back")
+
+    fake.jobs["555"] = ["COMPLETED", "3600", "/r/c/lost_1"]
+    fake.jobs["556"] = ["COMPLETED", "3600", "/r/other_study/x_1"]
+    jobs = P.load_jobs(out) + [{"job_id": None, "state": "SUBMITTING", "reservation": "z", "pid": 2 ** 30,
+                                "requested_node_hours": 40}]
+    P._save_jobs(out, jobs)
+    P._adopt_lost_jobs(fake, out, "/r/c")
+    led = {j["job_id"]: j for j in P.load_jobs(out)}
+    check("555" in led and led["555"]["used_node_hours"] == 4.0 and "556" not in led and None not in led,
+          "a lost job is added, another study's is not, a dead submit is cleared")
+    check("no local case" in P.fetch_results(out, "555").get("error", ""), "a lost job without a case is not fetched blindly")
+    check(not P.submit_case(out, case, nodes=4, commands="checkMesh > log.x", after="999")["ok"],
+          "a job can only wait on this study's own job")

@@ -15179,7 +15179,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
 
     def hpc_submit_case(case_dir: str, nodes: int = 1, time_limit: str = "01:00:00", qos: str = "regular",
                         ntasks: int = 0, commands: str = "", label: str = "", decomposed: bool = False,
-                        rerun_of: str = "") -> dict:
+                        rerun_of: str = "", after: str = "") -> dict:
         """Copy a case folder of this study to Perlmutter and submit it as a
         Slurm job. Returns the job id; nothing waits for it.
 
@@ -15202,6 +15202,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
           into exactly ntasks parts), so the job skips a long serial decomposePar.
         rerun_of: the job id of an earlier job of this study to run again in its
           folder on Perlmutter, without uploading the case again.
+        after: the job id of a job of this study this one starts after. With
+          rerun_of it chains a run longer than one job's time limit: the second
+          job goes on in the same folder from the last written time.
         A study submits only when it was launched with Perlmutter switched on;
         otherwise this writes the job script and reports what it would cost."""
         path, why = _nn_path(case_dir)
@@ -15211,7 +15214,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             return {"ok": False, "error": f"{path} is not an OpenFOAM case (no system/controlDict)"}
         return _hpc_call("submit_case", path, nodes=int(nodes), ntasks=int(ntasks), time_limit=str(time_limit),
                          qos=str(qos), commands=str(commands or ""), label=str(label or ""),
-                         decomposed=bool(decomposed), rerun_of=str(rerun_of or ""))
+                         decomposed=bool(decomposed), rerun_of=str(rerun_of or ""), after=str(after or ""))
 
     def hpc_job_status(job_id: str) -> dict:
         """A submitted job's Slurm state, elapsed time, exit code and the last

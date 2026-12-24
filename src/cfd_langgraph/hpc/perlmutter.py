@@ -44,6 +44,7 @@ OpenFOAM in it, read a job's state, copy results back, cancel its own jobs.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
@@ -53,6 +54,7 @@ import re
 import shlex
 import tarfile
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -320,6 +322,50 @@ def _save_jobs(out_dir: Path, jobs: List[Dict[str, Any]]) -> None:
     tmp.replace(p)
 
 
+@contextmanager
+def _ledger_lock(out_dir: Path) -> Iterator[None]:
+    """Held for each read-change-write of the ledger, never across a remote call."""
+    lock = _ledger_path(out_dir).with_suffix(".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with lock.open("a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _update_job(out_dir: Path, job_id: str, **changes: Any) -> None:
+    """Write some fields of one job into the ledger as it is now. Writing back
+    a list read before a remote call erased every job submitted meanwhile: five
+    jobs of pitching_wing_rans_vs_iddes_20261214 were lost, and not charged."""
+    with _ledger_lock(out_dir):
+        jobs = load_jobs(out_dir)
+        for j in jobs:
+            if j.get("job_id") is not None and str(j["job_id"]) == str(job_id):
+                j.update(changes)
+        _save_jobs(out_dir, jobs)
+
+
+def _pid_alive(pid: Any) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (ProcessLookupError, TypeError, ValueError):
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _submitting(j: Dict[str, Any]) -> bool:
+    return j.get("job_id") is None and j.get("state") == "SUBMITTING"
+
+
+def _drop_reservation(out_dir: Path, reservation: str) -> None:
+    with _ledger_lock(out_dir):
+        _save_jobs(out_dir, [j for j in load_jobs(out_dir) if j.get("reservation") != reservation])
+
+
 def _job_record(out_dir: Path, job_id: str) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     jobs = load_jobs(out_dir)
     return jobs, next((j for j in jobs if str(j.get("job_id")) == str(job_id)), None)
@@ -327,10 +373,11 @@ def _job_record(out_dir: Path, job_id: str) -> Tuple[List[Dict[str, Any]], Optio
 
 def charged_node_hours(jobs: List[Dict[str, Any]]) -> float:
     """Node-hours this study has spent or holds: the measured charge of a
-    finished job, the requested maximum of one still queued or running."""
+    finished job, the requested maximum of one still queued, running or being
+    submitted."""
     total = 0.0
     for j in jobs:
-        if j.get("job_id") is None:
+        if j.get("job_id") is None and not _submitting(j):
             continue
         total += float(j["used_node_hours"] if j.get("used_node_hours") is not None
                        else j.get("requested_node_hours", 0.0))
@@ -480,6 +527,7 @@ def job_script(*, account: str, qos: str, nodes: int, ntasks: int, walltime_s: i
         f"#SBATCH -t {format_walltime(walltime_s)}",
         f"#SBATCH -J {name}",
         *([f"#SBATCH --dependency=afterany:{int(after)}"] if after else []),
+        f"#SBATCH -D {remote_case}",  # sacct's WorkDir then says which folder a job is for
         f"#SBATCH -o {remote_case}/slurm-%j.out",
         f"cd {shlex.quote(remote_case)}",
         openfoam_setup,
@@ -498,6 +546,20 @@ def job_script(*, account: str, qos: str, nodes: int, ntasks: int, walltime_s: i
 
 def _safe_name(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", text).strip("_")[:60] or "case"
+
+
+def _over_limits(jobs: List[Dict[str, Any]], cost: float, cfg: HpcConfig) -> str:
+    """Why a job of this cost may not be submitted now, or ''."""
+    spent = charged_node_hours(jobs)
+    if spent + cost > cfg.max_node_hours:
+        return (f"this job could cost {cost} node-hours; the study has {spent} of its "
+                f"{cfg.max_node_hours} committed (CFD_HPC_MAX_NODE_HOURS). Ask for fewer nodes or less "
+                "time, or finish with the results you have.")
+    count = sum(1 for j in jobs if j.get("job_id") is not None or _submitting(j))
+    if count >= cfg.max_jobs:
+        return (f"this study has submitted {count} jobs, its maximum (CFD_HPC_MAX_JOBS); "
+                "finish with the results you have")
+    return ""
 
 
 def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 0, time_limit: str = "01:00:00",
@@ -544,13 +606,9 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         return {"ok": False, "error": f"{nodes} nodes is over this study's maximum {cfg.max_nodes} "
                                       "(CFD_HPC_MAX_NODES)"}
     cost = node_hours(nodes, ntasks, qos, walltime_s)
-    jobs = load_jobs(out_dir)
-    spent = charged_node_hours(jobs)
-    if spent + cost > cfg.max_node_hours:
-        return {"ok": False, "error": (
-            f"this job could cost {cost} node-hours; the study has {spent} of its "
-            f"{cfg.max_node_hours} committed (CFD_HPC_MAX_NODE_HOURS). Ask for fewer nodes or less "
-            "time, or finish with the results you have.")}
+    why = _over_limits(load_jobs(out_dir), cost, cfg)
+    if why:
+        return {"ok": False, "error": why}
     if commands.strip():
         cmds, why = check_commands(commands, cfg.mpi_launch)
         if why:
@@ -560,11 +618,6 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
             cmds = default_commands(case_dir, ntasks, cfg.mpi_launch)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
-    submitted = [j for j in jobs if j.get("job_id") is not None]
-    if len(submitted) >= cfg.max_jobs:
-        return {"ok": False, "error": (
-            f"this study has submitted {len(submitted)} jobs, its maximum (CFD_HPC_MAX_JOBS); "
-            "finish with the results you have")}
     stamp = time.strftime("%Y%m%d_%H%M%S")
     name = _safe_name(label or case_dir.name)
     record: Dict[str, Any] = {
@@ -580,13 +633,16 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         dest = Path(out_dir) / "hpc" / f"dry_run_{name}_{stamp}.sh"
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(script)
-        jobs.append({**record, "script": str(dest)})
-        _save_jobs(out_dir, jobs)
+        with _ledger_lock(out_dir):
+            _save_jobs(out_dir, load_jobs(out_dir) + [{**record, "script": str(dest)}])
         why = ("CFD_HPC_ALLOW_SUBMIT is not 1" if not cfg.allow_submit else "CFD_HPC_ACCOUNT is not set")
         return {"ok": False, "dry_run": True, "script": str(dest), "requested_node_hours": cost,
                 "error": f"not submitted: {why}. Submitting to Perlmutter is switched on by the person "
                          "who launches the study; report that the case is ready and how much it would cost."}
     earlier = None
+    jobs = load_jobs(out_dir)
+    if after and not any(str(j.get("job_id")) == str(after) for j in jobs):
+        return {"ok": False, "error": f"job {after} is not one this study submitted"}
     if rerun_of:
         earlier = next((j for j in jobs if str(j.get("job_id")) == str(rerun_of) and j.get("remote_dir")), None)
         if earlier is None:
@@ -599,42 +655,65 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         if why:
             return {"ok": False, "error": why}
     data = b"" if earlier else pack_case(case_dir, decomposed=decomposed)
-    with connect(cfg) as (client, pm):
-        projects = {p.repo_name for p in client.user().projects()}
-        if cfg.account not in projects:
-            return {"ok": False, "error": f"account {cfg.account} is not one of this user's projects {sorted(projects)}"}
-        active = _refresh_states(pm, out_dir, jobs)
-        if len(active) >= cfg.max_active_jobs:
-            return {"ok": False, "error": (
-                f"this study has {len(active)} jobs queued or running ({', '.join(active)}), its maximum "
-                "at once (CFD_HPC_MAX_ACTIVE_JOBS); wait for one to finish (hpc_wait_for_job)")}
-        study_root = f"{_remote_root(pm, cfg)}/{_safe_name(Path(out_dir).name)}"
-        if earlier:
-            remote = earlier["remote_dir"]
-            if not _inside(remote, study_root):
-                return {"ok": False, "error": f"job {rerun_of}'s folder {remote} is not inside this study's {study_root}"}
-            code, out = run_remote(pm, f"test -f {shlex.quote(remote)}/system/controlDict")
-            if code != 0:
-                return {"ok": False, "error": f"the copy of job {rerun_of} is gone from Perlmutter ({remote})"}
-        else:
-            remote = f"{study_root}/{name}_{stamp}"
-            code, out = run_remote(pm, f"mkdir -p {shlex.quote(remote)}")
-            if code != 0:
-                return {"ok": False, "error": f"could not create {remote}: {out[-500:]}"}
-            upload_bytes(pm, data, remote, "case.tgz")
-            code, out = run_remote(pm, f"cd {shlex.quote(remote)} && tar xzf case.tgz --strip-components=1 && rm case.tgz")
-            if code != 0:
-                return {"ok": False, "error": f"could not unpack the case on Perlmutter: {out[-500:]}"}
-        script = job_script(account=cfg.account, qos=qos, nodes=nodes, ntasks=ntasks, walltime_s=walltime_s,
-                            name=name, remote_case=remote, commands=cmds, openfoam_setup=cfg.openfoam_setup,
-                            after=after)
-        job = pm.submit_job(script)
-        record.update(job_id=str(job.jobid), remote_dir=remote, study_root=study_root, state="PENDING", script=script,
-                      uploaded_mb=round(len(data) / 1e6, 1))
-    jobs.append(record)
-    _save_jobs(out_dir, jobs)
+    reservation = uuid.uuid4().hex
+    try:
+        with connect(cfg) as (client, pm):
+            projects = {p.repo_name for p in client.user().projects()}
+            if cfg.account not in projects:
+                return {"ok": False, "error": f"account {cfg.account} is not one of this user's projects {sorted(projects)}"}
+            study_root = f"{_remote_root(pm, cfg)}/{_safe_name(Path(out_dir).name)}"
+            _adopt_lost_jobs(pm, out_dir, study_root)
+            active = _refresh_states(pm, out_dir)
+            if len(active) >= cfg.max_active_jobs:
+                return {"ok": False, "error": (
+                    f"this study has {len(active)} jobs queued or running ({', '.join(active)}), its maximum "
+                    "at once (CFD_HPC_MAX_ACTIVE_JOBS); wait for one to finish (hpc_wait_for_job)")}
+            # Hold the hours before the upload, so jobs submitted side by side see
+            # each other's cost.
+            with _ledger_lock(out_dir):
+                jobs = load_jobs(out_dir)
+                why = _over_limits(jobs, cost, cfg)
+                if why:
+                    return {"ok": False, "error": why}
+                pending = [j for j in jobs if _submitting(j)]
+                if len(active) + len(pending) >= cfg.max_active_jobs:
+                    return {"ok": False, "error": (
+                        f"this study has {len(active)} jobs queued or running and {len(pending)} being submitted, "
+                        "its maximum at once (CFD_HPC_MAX_ACTIVE_JOBS); wait for one to finish (hpc_wait_for_job)")}
+                committed = round(charged_node_hours(jobs) + cost, 3)
+                _save_jobs(out_dir, jobs + [{**record, "state": "SUBMITTING", "reservation": reservation,
+                                             "pid": os.getpid()}])
+            if earlier:
+                remote = earlier["remote_dir"]
+                if not _inside(remote, study_root):
+                    return {"ok": False, "error": f"job {rerun_of}'s folder {remote} is not inside this study's {study_root}"}
+                code, out = run_remote(pm, f"test -f {shlex.quote(remote)}/system/controlDict")
+                if code != 0:
+                    return {"ok": False, "error": f"the copy of job {rerun_of} is gone from Perlmutter ({remote})"}
+            else:
+                remote = f"{study_root}/{name}_{stamp}"
+                code, out = run_remote(pm, f"mkdir -p {shlex.quote(remote)}")
+                if code != 0:
+                    return {"ok": False, "error": f"could not create {remote}: {out[-500:]}"}
+                upload_bytes(pm, data, remote, "case.tgz")
+                code, out = run_remote(pm, f"cd {shlex.quote(remote)} && tar xzf case.tgz --strip-components=1 && rm case.tgz")
+                if code != 0:
+                    return {"ok": False, "error": f"could not unpack the case on Perlmutter: {out[-500:]}"}
+            script = job_script(account=cfg.account, qos=qos, nodes=nodes, ntasks=ntasks, walltime_s=walltime_s,
+                                name=name, remote_case=remote, commands=cmds, openfoam_setup=cfg.openfoam_setup,
+                                after=after)
+            job = pm.submit_job(script)
+            record.update(job_id=str(job.jobid), remote_dir=remote, study_root=study_root, state="PENDING", script=script,
+                          uploaded_mb=round(len(data) / 1e6, 1))
+            # Recorded the moment the job exists; the finally below then finds
+            # no reservation left to drop.
+            with _ledger_lock(out_dir):
+                _save_jobs(out_dir, [j for j in load_jobs(out_dir) if j.get("reservation") != reservation
+                                     and str(j.get("job_id")) != record["job_id"]] + [record])
+    finally:
+        _drop_reservation(out_dir, reservation)
     return {"ok": True, "job_id": record["job_id"], "remote_dir": remote, "requested_node_hours": cost,
-            "study_node_hours_committed": round(spent + cost, 3), "study_node_hours_max": cfg.max_node_hours}
+            "study_node_hours_committed": committed, "study_node_hours_max": cfg.max_node_hours}
 
 
 def _inside(remote: str, root: str) -> bool:
@@ -654,37 +733,90 @@ def _job_folder(rec: Dict[str, Any]) -> str:
     return remote if _inside(remote, root) else ""
 
 
-def _refresh_states(pm: Any, out_dir: Path, jobs: List[Dict[str, Any]]) -> List[str]:
+def _measured_node_hours(qos: str, ntasks: Any, nodes: Any, elapsed_s: Any) -> float:
+    share = float(ntasks) / CORES_PER_NODE if qos == "shared" else float(nodes or 1)
+    return round(share * int(elapsed_s) / 3600.0, 3)
+
+
+def _refresh_states(pm: Any, out_dir: Path) -> List[str]:
     """Update the ledger's state of every job not yet ended, in one sacct
     call; the ids of those still queued or running."""
-    open_ids = [str(j["job_id"]) for j in jobs
-                if j.get("job_id") is not None and j.get("state") not in TERMINAL]
-    if not open_ids:
+    open_jobs = {str(j["job_id"]): j for j in load_jobs(out_dir)
+                 if j.get("job_id") is not None and j.get("state") not in TERMINAL}
+    if not open_jobs:
         return []
-    code, out = run_remote(pm, f"sacct -j {','.join(str(int(i)) for i in open_ids)} -X -n -P "
+    code, out = run_remote(pm, f"sacct -j {','.join(str(int(i)) for i in open_jobs)} -X -n -P "
                                "--format=JobID,State,ElapsedRaw,NNodes")
-    seen: Dict[str, Tuple[str, str, str]] = {}
+    active = set(open_jobs)  # one with no record yet counts as queued
     for line in out.splitlines():
         f = line.split("|")
-        if len(f) >= 4 and f[0] in open_ids:
-            seen[f[0]] = (f[1].split()[0] if f[1] else "", f[2], f[3])
-    active: List[str] = []
-    for j in jobs:
-        jid = str(j.get("job_id"))
-        if jid not in seen:
-            if jid in open_ids:
-                active.append(jid)  # no record yet: count it as queued
+        if len(f) < 4 or f[0] not in open_jobs or not f[1]:
             continue
-        state, elapsed, nnodes = seen[jid]
-        j["state"] = state or j.get("state")
-        if state in TERMINAL and elapsed.isdigit():
-            share = (float(j["ntasks"]) / CORES_PER_NODE if j.get("qos") == "shared"
-                     else float(nnodes or j.get("nodes") or 1))
-            j["used_node_hours"] = round(share * int(elapsed) / 3600.0, 3)
-        else:
-            active.append(jid)
-    _save_jobs(out_dir, jobs)
-    return active
+        j, state = open_jobs[f[0]], f[1].split()[0]
+        changes: Dict[str, Any] = {"state": state}
+        if state in TERMINAL:
+            active.discard(f[0])
+            if f[2].isdigit():
+                changes["used_node_hours"] = _measured_node_hours(j.get("qos"), j["ntasks"], f[3] or j.get("nodes"), f[2])
+        _update_job(out_dir, f[0], **changes)
+    return [i for i in open_jobs if i in active]
+
+
+def _adopt_lost_jobs(pm: Any, out_dir: Path, study_root: str) -> List[str]:
+    """Put this study's Perlmutter jobs that its ledger does not have into it,
+    so their hours count and they can be followed; the ids added. A job is this
+    study's when its Slurm folder is inside the study's, or (jobs from before
+    the script set that folder) when its slurm-<id>.out is there."""
+    code, out = run_remote(pm, f"ls -d {shlex.quote(study_root)}/*/slurm-*.out 2>/dev/null; "
+                               'echo ==; sacct -u "$USER" -S now-28days -X -n -P --format='
+                               "JobID,JobName%200,State,ElapsedRaw,NNodes,NCPUS,QOS,TimelimitRaw,Submit,WorkDir")
+    # NERSC refuses a wider range ("Too wide of a date range in query").
+    if "sacct: error" in out:
+        raise RuntimeError(f"could not list this study's jobs on Perlmutter: {out[-300:]}")
+    folders: Dict[str, str] = {}
+    listed, _, table = out.partition("\n==\n") if "\n==\n" in out else ("", "", out)
+    for line in listed.splitlines():
+        folder, _, name = line.strip().rpartition("/")
+        jid = name[len("slurm-"):-len(".out")]
+        if jid.isdigit() and _inside(folder, study_root):
+            folders[jid] = folder
+    rows: Dict[str, Tuple[List[str], str]] = {}
+    for line in table.splitlines():
+        f = line.split("|")
+        if len(f) < 10 or not f[0].isdigit() or not f[2]:
+            continue
+        folder = f[9] if _inside(f[9], study_root) else folders.get(f[0], "")
+        if folder:
+            rows[f[0]] = (f, folder)
+    with _ledger_lock(out_dir):
+        everything = load_jobs(out_dir)
+        # A submit whose process died holds hours for nothing; if its job did
+        # reach Slurm, the job is in rows and is added below.
+        jobs = [j for j in everything if not (_submitting(j) and not _pid_alive(j.get("pid")))]
+        busy = any(_submitting(j) for j in jobs)
+        known = {str(j["job_id"]) for j in jobs if j.get("job_id") is not None}
+        added = []
+        for jid, (f, folder) in rows.items():
+            state = f[2].split()[0]
+            if jid in known or (busy and state not in TERMINAL):
+                continue  # one being submitted right now is recorded by its own submit
+            qos = "shared" if "shared" in f[6] else f[6].split("_")[0]
+            nodes = int(f[4]) if f[4].isdigit() else 1
+            ntasks = max(1, int(f[5]) // 2) if f[5].isdigit() else nodes * CORES_PER_NODE  # NCPUS counts threads
+            limit_s = int(f[7]) * 60 if f[7].isdigit() else 0
+            case = next((j["case"] for j in jobs if j.get("remote_dir") == folder and j.get("case")), "")
+            jobs.append({
+                "job_id": jid, "case": case, "label": f[1], "qos": qos, "nodes": nodes, "ntasks": ntasks,
+                "time_limit": format_walltime(limit_s), "requested_node_hours": node_hours(nodes, ntasks, qos, limit_s),
+                "used_node_hours": (_measured_node_hours(qos, ntasks, nodes, f[3])
+                                    if state in TERMINAL and f[3].isdigit() else None),
+                "created": f[8], "state": state, "fetched": [], "remote_dir": folder, "study_root": study_root,
+                "adopted": "on Perlmutter but missing from this ledger",
+            })
+            added.append(jid)
+        if added or len(jobs) != len(everything):
+            _save_jobs(out_dir, jobs)
+    return added
 
 
 def _sacct(pm: Any, job_id: str) -> Dict[str, str]:
@@ -716,11 +848,12 @@ def job_status(out_dir: Path, job_id: str, tail_lines: int = 30) -> Dict[str, An
                                      "| sed 's/^/run exit code: /'")
     if not info:
         return {"ok": False, "error": f"sacct has no record of job {job_id} yet; try again shortly"}
-    rec["state"] = info["state"]
+    changes: Dict[str, Any] = {"state": info["state"]}
     if info["state"] in TERMINAL and info.get("elapsed_s", "").isdigit():
-        share = (float(rec["ntasks"]) / CORES_PER_NODE if rec["qos"] == "shared" else float(info["nodes"] or rec["nodes"]))
-        rec["used_node_hours"] = round(share * int(info["elapsed_s"]) / 3600.0, 3)
-    _save_jobs(out_dir, jobs)
+        changes["used_node_hours"] = _measured_node_hours(
+            rec["qos"], rec["ntasks"], info["nodes"] or rec["nodes"], info["elapsed_s"])
+    rec.update(changes)
+    _update_job(out_dir, job_id, **changes)
     return {"ok": True, "job_id": str(job_id), **info, "finished": info["state"] in TERMINAL,
             "output_tail": tail[-4000:], "used_node_hours": rec.get("used_node_hours")}
 
@@ -752,6 +885,8 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
     jobs, rec = _job_record(out_dir, job_id)
     if rec is None:
         return {"ok": False, "error": f"job {job_id} is not one this study submitted"}
+    if not rec.get("case"):
+        return {"ok": False, "error": f"job {job_id} has no local case folder on record to copy results into"}
     cfg = HpcConfig.from_env()
     remote = _job_folder(rec)
     if not remote:
@@ -772,9 +907,12 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
         members = [m for m in tf.getmembers() if not m.name.startswith(("processor", "./processor"))]
         tf.extractall(case_dir, members=members, filter="data")
-    rec.setdefault("fetched", []).append({"what": what, "at": time.strftime("%Y%m%d_%H%M%S"),
-                                          "mb": round(len(data) / 1e6, 1)})
-    _save_jobs(out_dir, jobs)
+    with _ledger_lock(out_dir):
+        jobs, rec = _job_record(out_dir, job_id)
+        if rec is not None:
+            rec.setdefault("fetched", []).append({"what": what, "at": time.strftime("%Y%m%d_%H%M%S"),
+                                                  "mb": round(len(data) / 1e6, 1)})
+            _save_jobs(out_dir, jobs)
     return {"ok": True, "case": str(case_dir), "mb": round(len(data) / 1e6, 1), "files": len(members)}
 
 
@@ -790,13 +928,10 @@ def cancel_job(out_dir: Path, job_id: str) -> Dict[str, Any]:
 def hpc_overview(out_dir: Path) -> Dict[str, Any]:
     """Whether Perlmutter is reachable and set up, what this study may spend and has spent."""
     cfg = HpcConfig.from_env()
-    jobs = load_jobs(out_dir)
     result: Dict[str, Any] = {
         "submit_allowed": cfg.allow_submit and bool(cfg.account), "account": cfg.account or None,
-        "study_node_hours_committed": charged_node_hours(jobs), "study_node_hours_max": cfg.max_node_hours,
+        "study_node_hours_max": cfg.max_node_hours,
         "max_nodes_per_job": cfg.max_nodes, "max_time_limit": format_walltime(cfg.max_walltime_s),
-        "jobs": [{k: j.get(k) for k in ("job_id", "label", "case", "state", "requested_node_hours",
-                                         "used_node_hours")} for j in jobs],
     }
     try:
         with connect(cfg) as (client, pm):
@@ -807,6 +942,14 @@ def hpc_overview(out_dir: Path) -> Dict[str, Any]:
             code, out = run_remote(pm, 'echo "OF=${WM_PROJECT_VERSION:-none}"; command -v simpleFoam || true')
             result["openfoam_version"] = next((l[3:] for l in out.splitlines() if l.startswith("OF=")), "unknown")
             result["remote_root"] = _remote_root(pm, cfg)
+            added = _adopt_lost_jobs(pm, out_dir, f"{result['remote_root']}/{_safe_name(Path(out_dir).name)}")
+            if added:
+                result["jobs_added_to_ledger"] = added
+            _refresh_states(pm, out_dir)
     except Exception as exc:  # reported, not raised: the agent must see why
         result["error"] = f"{type(exc).__name__}: {exc}"
+    jobs = load_jobs(out_dir)
+    result["study_node_hours_committed"] = charged_node_hours(jobs)
+    result["jobs"] = [{k: j.get(k) for k in ("job_id", "label", "case", "state", "requested_node_hours",
+                                             "used_node_hours", "remote_dir")} for j in jobs]
     return result
