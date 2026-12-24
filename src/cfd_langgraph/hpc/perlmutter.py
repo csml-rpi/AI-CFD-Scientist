@@ -102,13 +102,24 @@ viewFactorsGen XiFoam zipUpMesh
 FORBIDDEN_WORDS = ("codeStream", "#calc", "coded", "codeInclude", "codeOptions", "codeLibs",
                    "dynamicCode", "systemCall")
 BINARY_SUFFIXES = (".so", ".a", ".o", ".dylib")
+# This framework's own notes in a case folder: no solver input, not uploaded.
+# Their prose tripped the check above on a pitching-wing case.
+_OWN_NOTES = frozenset({"run_result.json", "setup_check.json", ".foamagent_state.json", ".case_scripts.json"})
 # Lines of a stock OpenFOAM Allrun that only set it up; skipped, not run.
 _ALLRUN_PREAMBLE = frozenset({'cd ${0%/*} || exit 1', 'cd "${0%/*}" || exit 1',
                               'cd ${0%/*} || exit 1    # Run from this directory'})
 
 
 def _forbidden_word(text: str) -> str:
-    return next((w for w in FORBIDDEN_WORDS if w in text), "")
+    """The first forbidden word in ``text``, not counting one that only ends a
+    longer word ("encoded")."""
+    for word in FORBIDDEN_WORDS:
+        at = text.find(word)
+        while at >= 0:
+            if at == 0 or not text[at - 1].isalnum():
+                return word
+            at = text.find(word, at + 1)
+    return ""
 
 
 def _bad_argument(token: str) -> str:
@@ -199,7 +210,7 @@ def check_case_files(case_dir: Path, decomposed: bool) -> str:
             rel = path.relative_to(case_dir)
             if path.is_symlink():
                 return f"{rel} is a symbolic link; copy the file into the case instead"
-            if name in dirs:
+            if name in dirs or (Path(root) == Path(case_dir) and name in _OWN_NOTES):
                 continue
             if name.lower().endswith(BINARY_SUFFIXES):
                 return f"{rel} is a compiled library; a Perlmutter case may not carry one"
@@ -225,7 +236,7 @@ def _file_has_forbidden_word(path: Path) -> str:
                 word = _forbidden_word(text)
                 if word:
                     return word
-                carry = (carry + block)[-longest:]
+                carry = (carry + block)[-longest - 1:]
     except (OSError, EOFError):
         return ""
 
@@ -433,7 +444,7 @@ def pack_case(case_dir: Path, decomposed: bool = False) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for child in sorted(Path(case_dir).iterdir()):
-            if child.name.startswith("processor") and not decomposed:
+            if child.name in _OWN_NOTES or (child.name.startswith("processor") and not decomposed):
                 continue
             tf.add(child, arcname=f"{Path(case_dir).name}/{child.name}")
     return buf.getvalue()

@@ -12,6 +12,9 @@ ledger and their hours were not counted against the study's cap.
 5. A job on Perlmutter that the ledger lacks is added, with its hours; one
    whose submitting process died is found the same way.
 
+6. The file check refuses a coded function object but not the word "encoded",
+   and the framework's own notes are neither checked nor uploaded.
+
 Nothing here reaches Perlmutter. Run: python scripts/test_hpc_ledger_parallel.py
 """
 from __future__ import annotations
@@ -133,3 +136,14 @@ with tempfile.TemporaryDirectory() as tmp:
     check("no local case" in P.fetch_results(out, "555").get("error", ""), "a lost job without a case is not fetched blindly")
     check(not P.submit_case(out, case, nodes=4, commands="checkMesh > log.x", after="999")["ok"],
           "a job can only wait on this study's own job")
+
+    (case / "run_result.json").write_text('{"note": "a hard-coded angle"}')
+    (case / "system" / "notes").write_text("the angle is encoded in the mesh")
+    import io
+    import tarfile
+    names = tarfile.open(fileobj=io.BytesIO(P.pack_case(case))).getnames()
+    check(P.check_case_files(case, False) == "" and "case/run_result.json" not in names
+          and "case/system/controlDict" in names, "notes and 'encoded' pass, and notes stay here")
+    for bad in ("type coded;", "type codedFixedValue;", "x #calc 1;", "{codeStream", " " * (4 * 1024 * 1024 - 3) + "coded"):
+        (case / "system" / "notes").write_text(bad)
+        check(P.check_case_files(case, False) != "", f"refused: {bad.strip()}")
