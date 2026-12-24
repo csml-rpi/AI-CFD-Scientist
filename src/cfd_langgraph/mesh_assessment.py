@@ -1063,15 +1063,21 @@ def assess_level(llm: Any, case: Path | str, *, case_description: str,
     messages = [SystemMessage(content=ASSESS_SYSTEM), HumanMessage(content=content)]
     check_dir = Path(images[0]).parent / "checks" if images else case / "review_checks"
     messages = _checked_messages(llm, case, messages, check_dir)
-    try:
-        out = structured_output(llm, _Verdict).invoke(messages)
-        return LevelAssessment(physically_plausible=bool(out.physically_plausible),
-                               numerically_adequate=bool(out.numerically_adequate),
-                               issues=[str(i) for i in out.issues], refine_where=str(out.refine_where),
-                               refine_how=str(out.refine_how), reason=str(out.reason),
-                               statistically_settled=bool(out.statistically_settled))
-    except Exception:  # noqa: BLE001
-        return None
+    # Asked twice: with Gemma 4 about half the reviews of a cavity study came
+    # back unusable, and the same reviews asked again answered. The reason was
+    # dropped, so nothing said why (gemma4_test_20261224).
+    for attempt in (1, 2):
+        try:
+            out = structured_output(llm, _Verdict).invoke(messages)
+            return LevelAssessment(physically_plausible=bool(out.physically_plausible),
+                                   numerically_adequate=bool(out.numerically_adequate),
+                                   issues=[str(i) for i in out.issues], refine_where=str(out.refine_where),
+                                   refine_how=str(out.refine_how), reason=str(out.reason),
+                                   statistically_settled=bool(out.statistically_settled))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[mesh-gate] review of {case.name}, attempt {attempt} of 2, gave no usable answer: "
+                  f"{type(exc).__name__}: {str(exc)[:400]}", flush=True)
+    return None
 
 
 # ------------------------------------------------------------ how later runs start
