@@ -1606,7 +1606,9 @@ def create_langchain_llm(
                 _, project = google.auth.default(
                     scopes=["https://www.googleapis.com/auth/cloud-platform"]
                 )
-            inner = ChatGoogleGenerativeAI(
+            from cfd_langgraph.llm.image_limit import with_image_limit
+
+            inner = with_image_limit(ChatGoogleGenerativeAI)(
                 model=m,
                 temperature=temperature,
                 vertexai=True,

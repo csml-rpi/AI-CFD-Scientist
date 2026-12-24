@@ -1063,9 +1063,9 @@ def assess_level(llm: Any, case: Path | str, *, case_description: str,
     messages = [SystemMessage(content=ASSESS_SYSTEM), HumanMessage(content=content)]
     check_dir = Path(images[0]).parent / "checks" if images else case / "review_checks"
     messages = _checked_messages(llm, case, messages, check_dir)
-    # Asked twice: with Gemma 4 about half the reviews of a cavity study came
-    # back unusable, and the same reviews asked again answered. The reason was
-    # dropped, so nothing said why (gemma4_test_20261224).
+    # Asked twice, and a failure says why: about half the reviews of a Gemma 4
+    # cavity study failed on the server's image limit (llm/image_limit.py), and
+    # the reason was dropped (gemma4_test_20261224).
     for attempt in (1, 2):
         try:
             out = structured_output(llm, _Verdict).invoke(messages)
