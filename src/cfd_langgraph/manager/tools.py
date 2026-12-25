@@ -7076,6 +7076,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             digest = hashlib.sha256((spec + "|" + ",".join(mesh_metrics)).encode()).hexdigest()[:16]
             return f"{max(times) if times else 0}|{digest}"
 
+        # Quantities that changed too much, whose size is then measured too, to
+        # tell one that is zero for this flow (mesh_assessment.zero_quantities).
+        scale_names: set = set()
         measure_errors: Dict[str, str] = {}  # label -> how its last measuring script failed
 
         def _measure_levels(cases: List[Path], label: str, prior: str = "") -> tuple[Dict[str, dict], bool]:
@@ -7102,6 +7105,11 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 _write_json(values_path, values)
             proc = None
             fresh: Dict[str, dict] = {}
+            specs = _read_json(gate_spec_path) or []
+            scaled = [mesh_assessment.scale_spec(m) for m in specs if m.get("name") in scale_names]
+            if scaled:
+                spec_path = mesh_dir / "gate_quantities_with_scale.json"
+                _write_json(spec_path, specs + scaled)
             if pending:
                 for c in pending:
                     _foam_marker(c)
@@ -7109,7 +7117,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     [
                         "scripts/analyze.py",
                         "--cases", *[str(c) for c in pending],
-                        "--metrics", ",".join(mesh_metrics),
+                        "--metrics", ",".join([*mesh_metrics, *(m["name"] for m in scaled)]),
                         "--output", str(pair_out),
                         "--qoi-source", "llm_pyvista",
                         "--measure-only",
@@ -7184,7 +7192,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     and (transient_case or k.endswith(".mean"))})
             common = [
                 k for k in q_a
-                if k in q_b and k not in skip_keys
+                if k in q_b and k not in skip_keys and not k.endswith("__scale")
                 and isinstance(q_a.get(k), (int, float)) and isinstance(q_b.get(k), (int, float))
                 and math.isfinite(float(q_a[k])) and math.isfinite(float(q_b[k]))
             ]
@@ -7893,7 +7901,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
             # (95.5%) passed as an ordinary refinement change (sd7003_trial_2).
             # The ratio of the two sizes is compared instead.
             factor = 1.0 + _GATE_DOUBT_PERCENT / 100.0
-            jumps = {k: p for k, p in pct_changes.items() if k in mesh_metrics and (
+            zero = mesh_assessment.zero_quantities(q_a, q_b, list(pct_changes))
+            jumps = {k: p for k, p in pct_changes.items() if k in mesh_metrics and k not in zero and (
                 p > _GATE_DOUBT_PERCENT
                 or max(abs(q_a[k]), abs(q_b[k])) > factor * min(abs(q_a[k]), abs(q_b[k])))}
             if jumps and child_settled:
@@ -7905,6 +7914,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     "robust to small local fluctuations (for example a sign change of a near-zero "
                     "quantity), not the first point that happens to meet a threshold.")
                 print(f"[mesh-gate] {label}: {doubt[:300]}; writing the extractor again", flush=True)
+                scale_names.update(jumps)
                 pct_changes, q_a, q_b = _pair_qois(parent, ref_dir, label, prior=doubt, rewrites=1)
             # Decided in code from the reviewed quantities. An empty comparison
             # is not converged: "nothing changed" and "nothing was measured"
@@ -7927,6 +7937,7 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                     "a short sign change of a near-zero quantity), not the first point that happens to "
                     "meet a threshold. If it already is, measure it the same way.")
                 print(f"[mesh-gate] {label}: {doubt[:300]}; writing the extractor again", flush=True)
+                scale_names.update(over)
                 pct_changes, q_a, q_b = _pair_qois(parent, ref_dir, label, prior=doubt, rewrites=1)
                 decision = mesh_assessment.pair_verdict(pct_changes, q_a, q_b)
             print(f"[mesh-gate] {label}: converged={decision['converged']} — {decision['reason'][:400]}",

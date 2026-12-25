@@ -1598,14 +1598,52 @@ def relative_changes(q_a: Dict[str, Any], q_b: Dict[str, Any], keys: List[str]) 
     return out
 
 
+# A gate quantity this much smaller than its own integrand is zero for this flow.
+ZERO_FRACTION = 0.01
+
+
+def scale_spec(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """The metric ``<name>__scale``: how large the quantity's own integrand is.
+    Asked for as a metric, not as a remark beside the others, which Gemma 4
+    passed over."""
+    name, definition = spec["name"], str(spec.get("description", ""))
+    text = (
+        f"The size of what {name} averages. {name} is: {definition} If that is an average, integral or "
+        "sum, over a line, area or volume, of a signed quantity whose positive and negative parts can "
+        "cancel, return the same average, integral or sum, over the same points and weights, of the "
+        f"ABSOLUTE VALUE of that signed quantity: abs() of each sample first, then the average, never "
+        f"abs({name}). If {name} is anything else (a value at a point, a difference, a maximum or "
+        "minimum, a position, a net force, flux or coefficient), return 0.")
+    return {**spec, "name": f"{name}__scale", "description": text,
+            "computation_hint": text + " Use the same fields and time as for " + name + "."}
+
+
+def zero_quantities(q_a: Dict[str, Any], q_b: Dict[str, Any], keys: List[str]) -> List[str]:
+    """The compared quantities that are zero for this flow: on both levels
+    below ZERO_FRACTION of ``<name>__scale``, the same average taken of the
+    absolute value. A percentage of such a remainder never settles: the mean
+    velocities through a closed cavity's centrelines, zero by continuity, went
+    -3.5e-6 -> -1.5e-6 (57%) and held Re 400 back through six meshes while the
+    pressure difference changed 0.15% (gemma4_test_20261224/cavity_r1)."""
+    def zero(q: Dict[str, Any], k: str) -> bool:
+        scale = q.get(f"{k}__scale")
+        return (isinstance(scale, (int, float)) and math.isfinite(float(scale)) and float(scale) > 0
+                and abs(float(q[k])) <= ZERO_FRACTION * float(scale))
+    return [k for k in keys if zero(q_a, k) and zero(q_b, k)]
+
+
 def pair_verdict(pct: Dict[str, float], q_a: Dict[str, Any], q_b: Dict[str, Any],
                  tolerance: float = GATE_TOLERANCE_PERCENT) -> Dict[str, Any]:
     """Converged when every compared quantity changed by at most ``tolerance``
-    percent; decided here, not by a model."""
+    percent; decided here, not by a model. A quantity that is zero for this
+    flow is left out, and named; something else must still agree."""
+    zero = zero_quantities(q_a, q_b, list(pct))
+    pct = {k: p for k, p in pct.items() if k not in zero}
     over = sorted((k for k, p in pct.items() if p > tolerance), key=lambda k: -pct[k])
     converged = bool(pct) and not over
     if not pct:
-        reason = "No quantity could be compared between the two levels."
+        reason = ("Every quantity compared is zero for this flow, so none can show convergence."
+                  if zero else "No quantity could be compared between the two levels.")
     elif converged:
         reason = f"All {len(pct)} quantities changed by at most {tolerance:g}%."
     else:
@@ -1616,7 +1654,8 @@ def pair_verdict(pct: Dict[str, float], q_a: Dict[str, Any], q_b: Dict[str, Any]
         "tolerance_percent": tolerance,
         "changes_percent": {k: round(p, 3) for k, p in sorted(pct.items())},
         "over_tolerance": over,
-        "reason": reason,
+        "reason": reason + (f" Left out, zero for this flow: {', '.join(zero)}." if zero else ""),
+        **({"zero_for_this_flow": zero} if zero else {}),
     }
 
 

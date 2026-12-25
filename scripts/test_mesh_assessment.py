@@ -161,6 +161,22 @@ with tempfile.TemporaryDirectory() as tmp:
     check("all within 5% converges", v2["converged"], v2)
     check("an empty comparison never converges", not pair_verdict({}, qa, qb)["converged"])
 
+    # The closed cavity at Re 400: means zero by continuity never settle in percent.
+    qa = {"mean_v": -3.4614e-06, "mean_v__scale": 0.2, "mean_u": 0.00112, "mean_u__scale": 0.2, "dp": -0.08408}
+    qb = {"mean_v": -1.48136e-06, "mean_v__scale": 0.2, "mean_u": 0.00106, "mean_u__scale": 0.2, "dp": -0.08395}
+    keys = ["mean_v", "mean_u", "dp"]
+    v = pair_verdict(relative_changes(qa, qb, keys), qa, qb)
+    check("means that are zero for the flow do not block", v["converged"] and v["zero_for_this_flow"] == keys[:2], v)
+    check("and are named in the reason", "mean_v" in v["reason"], v["reason"])
+    v = pair_verdict(relative_changes(qa, qb, keys[:2]), qa, qb)
+    check("only zero quantities never converge", not v["converged"], v)
+    big = dict(qb, mean_u=0.05)
+    v = pair_verdict(relative_changes(qa, big, keys), qa, big)
+    check("zero on one level only still blocks", not v["converged"] and "mean_u" in v["over_tolerance"], v)
+    bare = {k: x for k, x in qa.items() if "__" not in k}
+    v = pair_verdict(relative_changes(bare, qb, keys), bare, qb)
+    check("no scale, no exemption", not v["converged"] and "zero_for_this_flow" not in v, v)
+
     print("== 6. quantity review applied")
     specs = [quantity_spec(n, f"definition of {n}", transient=False, from_inventory=True)
              for n in ("max_abs_u", "max_abs_p", "u_min_vertical_centreline")]

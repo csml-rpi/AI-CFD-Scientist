@@ -145,6 +145,24 @@ _REFERENCE_DATA_RULE = (
 )
 
 
+def _keep_best(pngs: List[Path], best: Dict[str, bytes]) -> Dict[str, bytes]:
+    """The larger of the readable figures here and the best set so far, held in
+    memory because each new attempt draws over the same names."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    now: Dict[str, bytes] = {}
+    for p in pngs:
+        try:
+            data = p.read_bytes()
+            Image.open(BytesIO(data)).load()  # a figure cut off by the crash fails here
+            now[p.name] = data
+        except Exception:
+            continue
+    return now if len(now) > len(best) else best
+
+
 def viz_creator(
     model: str,
     foam_output_dir: Path,
@@ -389,6 +407,11 @@ def viz_creator(
     last_error = ""
     last_script = ""
     images: List[Path] = []
+    # Eight finished figures were deleted because the ninth crashed, on each of
+    # four attempts, and the case was then judged with no figure at all
+    # (gemma4_test_20261224/cavity_r1, case_001). The best set comes back below
+    # when no attempt succeeds.
+    best: Dict[str, bytes] = {}
     attempt = 0
 
     # If no reference script explicitly provided, try to reuse an existing viz_script.py
@@ -466,6 +489,7 @@ def viz_creator(
             last_error = f"Return code: {rc}\nSTDOUT:\n{out[-1000:]}\nSTDERR:\n{snippet}\n"
             last_script = script_text
             took = time.monotonic() - started
+            best = _keep_best(pngs, best)
             # Clean up any partial images
             for p in pngs:
                 try:
@@ -533,6 +557,7 @@ def viz_creator(
             last_error = f"Viz accepted on final attempt with reviewer rejection: {reason}"
             break
 
+        best = _keep_best(pngs, best)
         for p in pngs:
             try:
                 p.unlink()
@@ -541,6 +566,14 @@ def viz_creator(
 
         # brief backoff before retry
         time.sleep(min(2.0, 0.25 * (1 + random.random())))
+
+    incomplete = False
+    if not images and best:
+        for name, data in best.items():
+            (viz_dir / name).write_bytes(data)
+        images = sorted(viz_dir / name for name in best)
+        incomplete = True
+        _log(f"no attempt finished; keeping the {len(images)} figures the best one drew")
 
     if images:
         _log(f"SUCCESS: {len(images)} images after {attempt} attempt(s)")
@@ -551,6 +584,7 @@ def viz_creator(
         "ok": bool(images),
         "images": [str(p) for p in images],
         "attempts": attempt,
+        "incomplete": incomplete,
         "last_error": last_error,
         "foam_output_dir": str(foam_output_dir),
         "viz_dir": str(viz_dir),

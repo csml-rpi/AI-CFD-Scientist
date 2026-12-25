@@ -364,7 +364,7 @@ ResultsInterpreterAgent:
     This is the log of the solver (last 20 lines):
     {solver_log}
 
-    Return ONLY a JSON object with keys such as: rerun_required (bool), summary (string), data_quality (string), recommendations (string). Add other keys if useful. No markdown, no prose outside the JSON.
+    Return ONLY a JSON object with keys such as: rerun_required (bool), requirement_met (bool), summary (string), data_quality (string), recommendations (string). Add other keys if useful. No markdown, no prose outside the JSON.
 
   viz_quality_system_prompt: |
     You are a CFD visualization reviewer. You receive the user requirement and images generated from an OpenFOAM simulation (mesh, field contours, different angles). Decide if these visualizations are sufficient to judge whether the run succeeded and met the user requirement. These images may be embedded in a manuscript, so treat them as publication candidates.

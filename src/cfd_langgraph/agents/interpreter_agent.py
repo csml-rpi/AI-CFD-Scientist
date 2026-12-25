@@ -92,6 +92,25 @@ def _case_inventory_text(case_dir: Path) -> str:
         return f"(inventory unavailable: {type(exc).__name__}: {exc})"
 
 
+def _verdict(parsed: Dict[str, Any]) -> Tuple[bool, bool]:
+    """(rerun_required, requirement_met) from what a review answered.
+
+    Both given: both kept, but for a rerun, which never meets the requirement.
+    Forced to each other's inverse, "solution sound, records missing" (no rerun,
+    requirement not met) could not be said, so every missing record came back
+    RERUN and asked for a whole new solve (shelf_demo_hystrath_20261022_1030,
+    case_001, case_004, case_005). One given: the other is its inverse. Neither:
+    no rerun, requirement met."""
+    rr, rm = parsed.get("rerun_required"), parsed.get("requirement_met")
+    if rr is not None and rm is not None:
+        return bool(rr), bool(rm) and not bool(rr)
+    if rr is not None:
+        return bool(rr), not bool(rr)
+    if rm is not None:
+        return not bool(rm), bool(rm)
+    return False, True
+
+
 class ResultsInterpreterAgent:
     """Max distinct visualization types to suggest per experiment (tweak as needed)."""
     MAX_EXP_VIZ = 10
@@ -521,7 +540,13 @@ class ResultsInterpreterAgent:
         rc = experiment_results.get("returncode")
         parsed.setdefault("rerun_required", rc != 0)
         parsed.setdefault("simulation_success", rc == 0)
-        parsed.setdefault("requirement_met", False)
+        # An unanswered requirement_met is not a "no": read as one, two cases
+        # reviewed "Converged", no rerun, came back REVISE with nothing to change
+        # and could not be analysed (gemma4_test_20261224/cavity_r1). A reply
+        # that could not be read still meets nothing.
+        parsed["rerun_required"], parsed["requirement_met"] = _verdict(parsed)
+        if parsed.get("parse_error") or parsed["simulation_success"] is False:
+            parsed["requirement_met"] = False
         parsed.setdefault("viz_ok", False)
         parsed.setdefault("viz_attempts", [])
         return parsed
@@ -637,6 +662,11 @@ class ResultsInterpreterAgent:
             }
         )
 
+        if viz_result.get("incomplete"):
+            user_req += ("\n\nABOUT THE FIGURES: the script that draws figures for this review stopped "
+                         "before finishing, so some planned views are absent. That is no fault of the "
+                         "case: judge the run on the figures below and the solver log.")
+
         system_interp = self.prompts.get(
             "interpretation_system_prompt",
             "You are a CFD results interpreter. Given the user requirement and visualization images "
@@ -679,34 +709,7 @@ class ResultsInterpreterAgent:
         except Exception:
             parsed = {"raw": content, "parse_error": True}
 
-        # Normalize rerun_required/requirement_met to avoid contradictory states.
-        # Rules:
-        # 1) If only rerun_required is provided, requirement_met is its inverse.
-        # 2) Else if requirement_met is provided, rerun_required is its inverse.
-        # 3) If neither is provided, default to rerun_required=False and requirement_met=True.
-        rr_raw = parsed.get("rerun_required", None)
-        rm_raw = parsed.get("requirement_met", None)
-        rr_provided = rr_raw is not None
-        rm_provided = rm_raw is not None
-
-        # Both given: both kept, but for a rerun, which never meets the
-        # requirement. Forced to each other's inverse, "solution sound, records
-        # missing" (no rerun, requirement not met) could not be said, so every
-        # missing record came back RERUN and asked for a whole new solve
-        # (shelf_demo_hystrath_20261022_1030, case_001, case_004, case_005).
-        if rr_provided and rm_provided:
-            rerun_required = bool(rr_raw)
-            requirement_met = bool(rm_raw) and not rerun_required
-        elif rr_provided:
-            rerun_required = bool(rr_raw)
-            requirement_met = not rerun_required
-        elif rm_provided:
-            requirement_met = bool(rm_raw)
-            rerun_required = not requirement_met
-        else:
-            rerun_required = False
-            requirement_met = True
-
+        rerun_required, requirement_met = _verdict(parsed)
         parsed["rerun_required"] = rerun_required
         parsed["requirement_met"] = requirement_met
         parsed.setdefault("simulation_success", True)
