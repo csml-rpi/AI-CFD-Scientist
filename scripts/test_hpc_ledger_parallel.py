@@ -72,7 +72,7 @@ def setup(tmp, name):
     def connect(cfg):
         yield NS(user=lambda: NS(projects=lambda: [NS(repo_name="m0")])), fake
 
-    P.connect, P.run_remote = connect, lambda pm, cmd: pm.run(cmd)
+    P.connect, P.run_remote = connect, lambda pm, cmd, limit_s=0: pm.run(cmd)
     P.upload_bytes = lambda *a: time.sleep(0.2)
     out = Path(tmp) / name
     case = out / "case"
@@ -90,6 +90,24 @@ def check(ok, what):
     if not ok:
         sys.exit(1)
 
+
+# A command NERSC never finishes ends in an error that a wait goes on through.
+class Task:
+    def __init__(self, ends_after):
+        self.left, self.status = ends_after, "NEW"
+        self.result = NS(exit_code=0, output="hi", error="")
+
+    def update(self):
+        self.left -= 1
+        self.status = "COMPLETED" if self.left <= 0 else "ACTIVE"
+
+
+check(P.run_remote(NS(_run_task=lambda c: Task(1)), "true") == (0, "hi"), "a finished command returns its output")
+try:
+    P.run_remote(NS(_run_task=lambda c: Task(10**9)), "true", limit_s=0)
+    check(False, "a command that never ends is given up on")
+except P.NerscNoAnswer as exc:
+    check(P._nersc_unavailable(exc), "a command that never ends is given up on, as an outage")
 
 with tempfile.TemporaryDirectory() as tmp:
     fake, out, case = setup(tmp, "a")

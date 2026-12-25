@@ -453,17 +453,62 @@ def connect(cfg: HpcConfig) -> Iterator[Any]:
             "file in ~/.superfacility")
     # A bare Client() does not load the key file; it has to be passed.
     with Client(key=cfg.key) as client:
-        yield client, client.compute(Machine.perlmutter)
+        pm = client.compute(Machine.perlmutter)
+        # submit_job waits for its own task through this method, without end.
+        # pm is a pydantic model, which refuses a plain attribute assignment.
+        object.__setattr__(pm, "_wait_for_task", lambda task_id: _submit_task_result(pm, task_id))
+        yield client, pm
 
 
-def run_remote(pm: Any, command: str) -> Tuple[int, str]:
+class NerscNoAnswer(TimeoutError):
+    """NERSC took a command and never said it had ended."""
+
+
+# How long a remote command may stay unfinished: a short one, and one that packs,
+# unpacks or splits a case.
+COMMAND_WAIT_S = 600
+FILES_WAIT_S = 3600
+
+
+def _finish_task(task: Any, limit_s: float) -> Any:
+    """Poll a NERSC task until it ends, for at most limit_s. The client's own
+    wait has no limit: one status check that NERSC never finished held the
+    pitching study from midnight to 09:30, past the end of the job it was
+    waiting for (pitching_wing_rans_vs_iddes_20261214)."""
+    deadline = time.monotonic() + limit_s
+    while True:
+        task.update()
+        status = str(getattr(task.status, "value", task.status) or "").upper()
+        if status in ("COMPLETED", "CANCELLED", "FAILED"):
+            return task
+        if time.monotonic() >= deadline:
+            raise NerscNoAnswer(f"NERSC still reports the command as {status or 'unknown'} after {limit_s:g} s")
+        time.sleep(1)
+
+
+def _submit_task_result(pm: Any, task_id: Any) -> Any:
+    """What the client's Compute._wait_for_task returns, with a time limit."""
+    from sfapi_client.compute import CommandTask
+    from sfapi_client.exceptions import SfApiError
+
+    try:
+        task = _finish_task(CommandTask(compute=pm, id=task_id), COMMAND_WAIT_S)
+    except NerscNoAnswer as exc:
+        raise NerscNoAnswer(f"{exc}. The job may have been submitted all the same: call hpc_overview, which "
+                            "lists it if it was, before submitting again") from exc
+    if str(getattr(task.status, "value", task.status)).upper() == "FAILED":
+        raise SfApiError(str(task.result))
+    return task.result
+
+
+def run_remote(pm: Any, command: str, limit_s: float = COMMAND_WAIT_S) -> Tuple[int, str]:
     """One command on a Perlmutter login node, as a login shell (so ~/.bashrc
     and its modules load). Returns (exit code, output).
 
     Not Compute.run(): it raises on a non-zero exit, and on stderr noise when
     the API gives no exit code, which Lmod's module messages are."""
     task = pm._run_task(f"bash -lc {shlex.quote(command)}")
-    task._wait()
+    _finish_task(task, limit_s)
     result = task.result
     code = getattr(result, "exit_code", None)
     out = (getattr(result, "output", "") or "") + (getattr(result, "error", "") or "")
@@ -505,7 +550,8 @@ def upload_bytes(pm: Any, data: bytes, remote_dir: str, name: str) -> None:
         parts.append(piece.filename)
     want = hashlib.sha256(data).hexdigest()
     code, out = run_remote(pm, f"cd {shlex.quote(remote_dir)} && cat {' '.join(parts)} > {shlex.quote(name)}"
-                               f" && rm -f {' '.join(parts)} && sha256sum {shlex.quote(name)}")
+                               f" && rm -f {' '.join(parts)} && sha256sum {shlex.quote(name)}",
+                           limit_s=FILES_WAIT_S)
     if code != 0 or want not in out:
         raise RuntimeError(f"upload of {name} did not arrive intact: {out[-500:]}")
 
@@ -514,7 +560,7 @@ def download_file(pm: Any, remote_file: str) -> bytes:
     """remote_file's bytes, moved in CHUNK pieces and checked."""
     q = shlex.quote(remote_file)
     code, out = run_remote(pm, f"rm -f {q}.part* && split -b {CHUNK} -d -a 4 {q} {q}.part"
-                               f" && sha256sum {q} && ls -1 {q}.part*")
+                               f" && sha256sum {q} && ls -1 {q}.part*", limit_s=FILES_WAIT_S)
     if code != 0:
         raise RuntimeError(f"could not prepare {remote_file} for download: {out[-500:]}")
     lines = out.split()
@@ -754,7 +800,8 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
                 if code != 0:
                     return {"ok": False, "error": f"could not create {remote}: {out[-500:]}"}
                 upload_bytes(pm, data, remote, "case.tgz")
-                code, out = run_remote(pm, f"cd {shlex.quote(remote)} && tar xzf case.tgz --strip-components=1 && rm case.tgz")
+                code, out = run_remote(pm, f"cd {shlex.quote(remote)} && tar xzf case.tgz --strip-components=1 && rm case.tgz",
+                                       limit_s=FILES_WAIT_S)
                 if code != 0:
                     return {"ok": False, "error": f"could not unpack the case on Perlmutter: {out[-500:]}"}
             script = job_script(account=cfg.account, qos=qos, nodes=nodes, ntasks=ntasks, walltime_s=walltime_s,
@@ -917,8 +964,10 @@ def job_status(out_dir: Path, job_id: str, tail_lines: int = 30) -> Dict[str, An
 
 
 def _nersc_unavailable(exc: Exception) -> bool:
-    """NERSC's side failed for now (a 5xx or 429 answer, a dropped connection),
-    as opposed to a bad key or a mistake in the call."""
+    """NERSC's side failed for now (a 5xx or 429 answer, a dropped connection, a
+    command it never finished), as opposed to a bad key or a mistake in the call."""
+    if isinstance(exc, NerscNoAnswer):
+        return True
     code = getattr(getattr(exc, "response", None), "status_code", None)
     return (isinstance(code, int) and (code >= 500 or code == 429)) or any(
         c.__name__ == "TransportError" for c in type(exc).__mro__)
@@ -976,7 +1025,7 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
     name = f"results_{int(job_id)}.tgz"
     with connect(cfg) as (client, pm):
         code, out = run_remote(pm, f"cd {shlex.quote(remote)} && rm -f {name} && "
-                                   f"tar czf {name} --ignore-failed-read {sel} 2>&1 | tail -5; ls -l {name}")
+                                   f"tar czf {name} --ignore-failed-read {sel} 2>&1 | tail -5; ls -l {name}", limit_s=FILES_WAIT_S)
         if code != 0 or name not in out:
             return {"ok": False, "error": f"could not pack the results on Perlmutter: {out[-800:]}"}
         data = download_file(pm, f"{remote}/{name}")
