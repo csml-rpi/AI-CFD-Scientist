@@ -175,3 +175,49 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(["bash", "-c", script], capture_output=True)
     check((run / "during.txt").read_text() == "" and (run / "hpc_exit.txt").read_text().strip() == "1",
           "an earlier job's exit code is not read as this one's")
+
+    # A misspelt or missing option is refused before the job queues, when OpenFOAM 10 is here to ask.
+    if P._app_options("foamDictionary"):
+        L = "srun --mpi=pmix"
+        check("no option -case" in P.check_commands("foamDictionary -case a system/controlDict -entry endTime -set 1", L)[1],
+              "foamDictionary -case is refused")
+        for good in ("foamDictionary a/system/controlDict -entry omega -set -0.5", "decomposePar -case a -force > log.d 2>&1",
+                     f"{L} -n 480 pimpleFoam -parallel -case a > log.p 2>&1", "postProcess -func yPlus -latestTime",
+                     "pimpleFoam -postProcess -func wallShearStress", "reconstructPar -latestTime", "checkMesh -allGeometry"):
+            check(P.check_commands(good, L)[1] == "", f"allowed: {good}")
+    else:
+        print("skip option checks: OpenFOAM 10 is not loaded")
+
+    # A wait outlasts NERSC's 500 answers, but not a refused key.
+    fake, out, case = setup(tmp, "outage")
+    jid = submit(out, case, 1)["job_id"]
+    real, calls = P.job_status, []
+
+    class Http(Exception):
+        def __init__(self, code):
+            super().__init__(f"HTTP {code}")
+            self.response = NS(status_code=code)
+
+    def flaky(*a, **k):
+        calls.append(1)
+        if len(calls) < 3:
+            raise Http(500)
+        fake.jobs[jid][:2] = ["COMPLETED", "60"]
+        return real(*a, **k)
+
+    pause, P.time.sleep = P.time.sleep, lambda s: None
+    try:
+        P.job_status = flaky
+        r = P.wait_for_job(out, jid, max_wait_s=100)
+        check(r.get("finished") and len(calls) == 3, "a wait goes on through 500 answers and sees the job end")
+        P.job_status = lambda *a, **k: (_ for _ in ()).throw(Http(500))
+        r = P.wait_for_job(out, jid, max_wait_s=0)
+        check(r["ok"] and not r["finished"] and "did not answer" in r["note"], "an outage is not a failed job")
+        P.job_status = lambda *a, **k: (_ for _ in ()).throw(Http(401))
+        try:
+            P.wait_for_job(out, jid, max_wait_s=100)
+            check(False, "a refused key ends the wait")
+        except Http:
+            check(True, "a refused key ends the wait")
+    finally:
+        P.job_status, P.time.sleep = real, pause

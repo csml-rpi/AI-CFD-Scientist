@@ -52,10 +52,12 @@ import math
 import os
 import re
 import shlex
+import subprocess
 import tarfile
 import time
 import uuid
 from contextlib import contextmanager
+from functools import lru_cache
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -144,6 +146,39 @@ def _plain_file_name(name: str) -> bool:
     return bool(name) and not name.startswith(".") and all(c.isalnum() or c in "._-" for c in name)
 
 
+@lru_cache(maxsize=None)
+def _app_options(app: str) -> frozenset:
+    """The options `app -help` lists in this machine's OpenFOAM 10 (the version
+    on Perlmutter); empty when that cannot be read, and nothing is then checked."""
+    from cfd_langgraph.foam_native.openfoam_env import resolve_openfoam_env
+
+    try:
+        env = resolve_openfoam_env(os.environ.get("WM_PROJECT_DIR", ""))
+        if env.get("WM_PROJECT_VERSION") != "10":
+            return frozenset()
+        res = subprocess.run([app, "-help"], env=env, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return frozenset()
+    if res.returncode != 0 or "options:" not in res.stdout:
+        return frozenset()
+    words = (line.split() for line in res.stdout.split("options:", 1)[1].splitlines() if line.startswith("  -"))
+    return frozenset(w[0] for w in words)
+
+
+def _unknown_option(tokens: List[str]) -> str:
+    """Why the application would stop at once on one of its options, or ''.
+    `foamDictionary -case stationary ...` ended the SST start of
+    pitching_wing_rans_vs_iddes_20261214 21 s into a job that had queued 5 h."""
+    # A solver's -postProcess mode takes options its -help does not list.
+    known = frozenset() if "-postProcess" in tokens else _app_options(tokens[0])
+    for before, token in zip(tokens, tokens[1:]):
+        # Not a value like -0.5, nor the value of the option before it (-set -x).
+        if known and re.fullmatch(r"-[A-Za-z]\w*", token) and token not in known and before not in ("-set", "-add", "-merge"):
+            return (f"{tokens[0]} has no option {token} in OpenFOAM 10, so the job would fail at that line; "
+                    f"it has {' '.join(sorted(known))}")
+    return ""
+
+
 def check_commands(text: str, mpi_launch: str) -> Tuple[str, str]:
     """The job's command lines, each checked and re-quoted; (script, '') or ('', why).
 
@@ -191,6 +226,9 @@ def check_commands(text: str, mpi_launch: str) -> Tuple[str, str]:
             why = _bad_argument(token)
             if why:
                 return "", f"line {line!r}: argument {token!r} names {why}; a job stays inside its case folder"
+        why = _unknown_option(tokens)
+        if why:
+            return "", f"line {line!r}: {why}"
         out.append(" ".join([*(shlex.quote(t) for t in head), *(shlex.quote(t) for t in tokens), *tail]))
     if not out:
         return "", "no command to run"
@@ -878,11 +916,31 @@ def job_status(out_dir: Path, job_id: str, tail_lines: int = 30) -> Dict[str, An
             "output_tail": tail[-4000:], "used_node_hours": rec.get("used_node_hours")}
 
 
+def _nersc_unavailable(exc: Exception) -> bool:
+    """NERSC's side failed for now (a 5xx or 429 answer, a dropped connection),
+    as opposed to a bad key or a mistake in the call."""
+    code = getattr(getattr(exc, "response", None), "status_code", None)
+    return (isinstance(code, int) and (code >= 500 or code == 429)) or any(
+        c.__name__ == "TransportError" for c in type(exc).__mro__)
+
+
 def wait_for_job(out_dir: Path, job_id: str, max_wait_s: int = 3600, poll_s: int = 60) -> Dict[str, Any]:
-    """job_status every poll_s until the job ends or max_wait_s passes."""
+    """job_status every poll_s until the job ends or max_wait_s passes. While
+    NERSC does not answer, the job runs on and so does the wait: a passing
+    "500 Internal Server Error" used to end it, and after three the repeated
+    call was refused (pitching_wing_rans_vs_iddes_20261214)."""
     deadline = time.time() + max(0, int(max_wait_s))
     while True:
-        status = job_status(out_dir, job_id)
+        try:
+            status = job_status(out_dir, job_id)
+        except Exception as exc:
+            if not _nersc_unavailable(exc):
+                raise
+            _, rec = _job_record(out_dir, job_id)
+            status = {"ok": True, "job_id": str(job_id), "finished": False, "state": "UNKNOWN",
+                      "last_known_state": (rec or {}).get("state"),
+                      "note": "NERSC did not answer the last status check, which says nothing about the job: "
+                              f"{type(exc).__name__}: {exc}"[:500]}
         if not status.get("ok") and "no record" not in status.get("error", ""):
             return status
         if status.get("finished") or time.time() >= deadline:
