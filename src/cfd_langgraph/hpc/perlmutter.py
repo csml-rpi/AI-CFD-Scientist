@@ -547,6 +547,9 @@ def job_script(*, account: str, qos: str, nodes: int, ntasks: int, walltime_s: i
         f"#SBATCH -D {remote_case}",  # sacct's WorkDir then says which folder a job is for
         f"#SBATCH -o {remote_case}/slurm-%j.out",
         f"cd {shlex.quote(remote_case)}",
+        # An earlier job's code (left in this folder, or uploaded with the case)
+        # would read as this one's while it is still running.
+        "rm -f hpc_exit.txt",
         openfoam_setup,
         'echo "host $(hostname) start $(date -Is) OpenFOAM ${WM_PROJECT_VERSION:-not loaded}"',
         "(",

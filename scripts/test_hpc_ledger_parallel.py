@@ -164,3 +164,14 @@ with tempfile.TemporaryDirectory() as tmp:
         link.unlink()
         link.symlink_to(target)
         check("outside" in P.check_case_files(case, False), f"refused link to {Path(target).name} ({'absolute' if target[0] == '/' else 'relative'})")
+
+    # An old exit code in the folder is gone while the new job runs; the new one replaces it.
+    import subprocess
+    run = Path(tmp) / "job folder"
+    run.mkdir()
+    (run / "hpc_exit.txt").write_text("0\n")
+    script = P.job_script(account="m1", qos="regular", nodes=1, ntasks=1, walltime_s=60, name="x", remote_case=str(run),
+                          commands="ls hpc_exit.txt > during.txt 2>/dev/null || true\nfalse", openfoam_setup=":")
+    subprocess.run(["bash", "-c", script], capture_output=True)
+    check((run / "during.txt").read_text() == "" and (run / "hpc_exit.txt").read_text().strip() == "1",
+          "an earlier job's exit code is not read as this one's")
