@@ -206,6 +206,29 @@ with tempfile.TemporaryDirectory() as tmp:
     else:
         print("skip option checks: OpenFOAM 10 is not loaded")
 
+    # A job whose commands name a file its folder does not have is refused.
+    check(P.needed_files("foamDictionary a/system/controlDict -entry endTime -set 1\n"
+                         "srun -n 4 pimpleFoam -parallel -case a > log.p 2>&1\nfoamDictionary 0/U -entry x\npimpleFoam")
+          == ["a/system/controlDict"], "the files the commands need are found")
+    fake, out, case = setup(tmp, "needs")
+    cmds = "foamDictionary {}system/controlDict -entry endTime -set 0.3"
+    r = P.submit_case(out, case, nodes=4, time_limit="01:00:00", commands=cmds.format("stationary/"))
+    check(not r["ok"] and "stationary/system/controlDict" in r["error"] and not fake.jobs, "upload: a missing file is refused")
+    first = P.submit_case(out, case, nodes=4, time_limit="01:00:00", commands=cmds.format(""))
+    check(first["ok"], "upload: an existing file is accepted")
+    plain = fake.run
+    fake.run = lambda c: (0, "MISSING=stationary/system/controlDict\nHAS=system\n") if "MISSING=" in c else plain(c)
+    r = P.submit_case(out, case, nodes=4, time_limit="01:00:00", commands=cmds.format("stationary/"), rerun_of=first["job_id"])
+    check(not r["ok"] and "holds: system" in r["error"] and len(fake.jobs) == 1 and len(P.load_jobs(out)) == 1,
+          "rerun: a missing file is refused and its hours are given back")
+    fake.run = plain
+    second = P.submit_case(out, case, nodes=4, time_limit="01:00:00", commands=cmds.format(""), rerun_of=first["job_id"])
+    check(second["ok"], "rerun: an existing file is accepted")
+    watched = {i: n for i, n in P.open_jobs(out).items() if i != first["job_id"]}
+    check(set(watched) == {second["job_id"]} and P.newly_ended(out, watched) == [], "nothing has ended yet")
+    fake.jobs[second["job_id"]][:2] = ["FAILED", "26"]
+    check([e["state"] for e in P.newly_ended(out, watched)] == ["FAILED"], "another job's failure is seen")
+
     # A wait outlasts NERSC's 500 answers, but not a refused key.
     fake, out, case = setup(tmp, "outage")
     jid = submit(out, case, 1)["job_id"]

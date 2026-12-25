@@ -235,6 +235,26 @@ def check_commands(text: str, mpi_launch: str) -> Tuple[str, str]:
     return "\n".join(out), ""
 
 
+def needed_files(cmds: str) -> List[str]:
+    """The files checked commands cannot start without, relative to the job's
+    folder: the controlDict of each -case, and the system/ or constant/ file
+    foamDictionary edits. The programs a job may run create none of these."""
+    out: List[str] = []
+    for line in cmds.splitlines():
+        tokens = shlex.split(line)
+        for before, token in zip(tokens, tokens[1:]):
+            if before == "-case":
+                out.append(f"{token.rstrip('/')}/system/controlDict")
+            if before == "foamDictionary" and {"system", "constant"} & set(token.split("/")[:-1]):
+                out.append(token)
+    return list(dict.fromkeys(out))
+
+
+def _missing_message(missing: List[str], top: List[str], where: str) -> str:
+    return (f"the commands use {', '.join(missing)}, which {where} does not have, so the job would fail at once. "
+            f"Paths are relative to that folder, which holds: {', '.join(top[:40]) or 'nothing'}")
+
+
 def check_case_files(case_dir: Path, decomposed: bool) -> str:
     """Why the case may not be uploaded ('' when it may): a symbolic link, a
     compiled library, or a dictionary that runs code."""
@@ -756,6 +776,10 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         record["after"] = str(after)
     if not earlier:
         why = check_case_files(case_dir, decomposed)
+        missing = [f for f in needed_files(cmds) if not (Path(case_dir) / f).is_file()]
+        if not why and missing:
+            why = _missing_message(missing, sorted(c.name for c in Path(case_dir).iterdir()
+                                                   if not c.name.startswith("processor")), "the case folder")
         if why:
             return {"ok": False, "error": why}
     data = b"" if earlier else pack_case(case_dir, decomposed=decomposed)
@@ -794,6 +818,19 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
                 code, out = run_remote(pm, f"test -f {shlex.quote(remote)}/system/controlDict")
                 if code != 0:
                     return {"ok": False, "error": f"the copy of job {rerun_of} is gone from Perlmutter ({remote})"}
+                # An extension of the SA start named stationary/, which that job's
+                # folder does not have, and failed after 2 h in the queue
+                # (pitching_wing_rans_vs_iddes_20261214, job 63891011).
+                needs = needed_files(cmds)
+                if needs:
+                    _, out = run_remote(pm, f"cd {shlex.quote(remote)} && for f in {' '.join(map(shlex.quote, needs))}; "
+                                            'do [ -f "$f" ] || echo "MISSING=$f"; done; '
+                                            'for f in *; do case "$f" in processor*) ;; *) echo "HAS=$f";; esac; done')
+                    marked = [l.strip().partition("=") for l in out.splitlines()]
+                    missing = [v for k, _, v in marked if k == "MISSING"]
+                    if missing:
+                        return {"ok": False, "error": _missing_message(
+                            missing, [v for k, _, v in marked if k == "HAS"], f"job {rerun_of}'s folder")}
             else:
                 remote = f"{study_root}/{name}_{stamp}"
                 code, out = run_remote(pm, f"mkdir -p {shlex.quote(remote)}")
@@ -1041,6 +1078,27 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
                                                   "mb": round(len(data) / 1e6, 1)})
             _save_jobs(out_dir, jobs)
     return {"ok": True, "case": str(case_dir), "mb": round(len(data) / 1e6, 1), "files": len(members)}
+
+
+def newly_ended(out_dir: Path, watched: Dict[str, str]) -> List[Dict[str, str]]:
+    """The jobs of ``watched`` (id: label) that have ended since, by one look at Slurm."""
+    if not watched:
+        return []
+    try:
+        with connect(HpcConfig.from_env()) as (client, pm):
+            _refresh_states(pm, out_dir)
+    except Exception as exc:
+        if not _nersc_unavailable(exc):
+            raise
+        return []
+    return [{"job_id": str(j["job_id"]), "label": str(j.get("label") or ""), "state": str(j["state"])}
+            for j in load_jobs(out_dir) if str(j.get("job_id")) in watched and j.get("state") in TERMINAL]
+
+
+def open_jobs(out_dir: Path) -> Dict[str, str]:
+    """This study's jobs its ledger does not have as ended (id: label)."""
+    return {str(j["job_id"]): str(j.get("label") or "") for j in load_jobs(out_dir)
+            if j.get("job_id") is not None and j.get("state") not in TERMINAL}
 
 
 def cancel_job(out_dir: Path, job_id: str) -> Dict[str, Any]:

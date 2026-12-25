@@ -15236,7 +15236,8 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         """Wait up to max_wait_s seconds (at most 4 h) for a job to end,
         checking every minute; returns its status as hpc_job_status does.
         It returns early when the user has sent a message, so the message is
-        read now rather than when the job ends."""
+        read now rather than when the job ends, and when another of this
+        study's jobs ends (other_jobs_ended), so a failure is dealt with now."""
         # A message typed during a wait is delivered at the agent's next step;
         # inside one long wait that was up to the job's whole time limit. On
         # the pitching-wing study the user's "prepare the other cases in
@@ -15244,6 +15245,12 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         # (pitching_wing_rans_vs_iddes_20261214).
         from cfd_langgraph.cli.activity import STEERING_QUEUE
 
+        from cfd_langgraph.hpc import perlmutter
+
+        # The SA extension failed 26 s after it started, while the study was
+        # 1 h into a 4 h wait on another job
+        # (pitching_wing_rans_vs_iddes_20261214, job 63891011).
+        others = {i: n for i, n in perlmutter.open_jobs(out_dir).items() if i != str(job_id)}
         deadline = time.time() + min(int(max_wait_s), 4 * 3600)
         while True:
             chunk = max(0, min(120, int(deadline - time.time())))
@@ -15255,6 +15262,16 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
                 result["stopped_for_user_message"] = (
                     "The wait stopped early because the user sent a message; the job is still "
                     "running on Perlmutter. Read the message, then wait again if needed.")
+                return result
+            try:
+                ended = perlmutter.newly_ended(out_dir, others)
+            except Exception:  # noqa: BLE001 - the wait itself reports a refused key
+                ended = []
+            if ended:
+                result["waited_until_end"] = False
+                result["other_jobs_ended"] = ended
+                result["note"] = ("The wait stopped early because the jobs in other_jobs_ended have ended; "
+                                  f"job {job_id} is still queued or running. Look at them, then wait again if needed.")
                 return result
 
     def hpc_fetch_results(job_id: str, what: str = "light") -> dict:
