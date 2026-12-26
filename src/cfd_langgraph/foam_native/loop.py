@@ -16,7 +16,7 @@ from . import allrun as allrun_mod
 from . import decomposer, parser, rag, review, writer
 from .case_clean import parse_time_dir, remove_stale_time_dirs
 from .openfoam_env import resolve_openfoam_env  # noqa: F401  (re-exported)
-from cfd_langgraph import case_sandbox, file_ledger
+from cfd_langgraph import case_sandbox, file_ledger, skipped_equations
 from cfd_langgraph.solver_shelf import run_env as case_env
 
 _CASE_FILE_DIRS = ("0", "constant", "system")
@@ -3629,6 +3629,7 @@ def run_foam_case(
         "base_case_seed_dir": str(base_case_seed_dir) if base_case_seed_dir else "",
         "setup_check": setup_check,
         **({"carried_changed_by_setup_check": carried_changed} if carried_changed else {}),
+        **({"equations_not_solved": not_solved} if (not_solved := skipped_equations.check_case(case_dir)) else {}),
     }
     # Written before Allrun.post runs, so its scripts can read the run's own
     # record (status, wall time, review history); they read a missing file
@@ -4755,6 +4756,7 @@ def refine_mesh_from_parent(
         "max_loop": max_loop,
         "wall_time_s": wall_time_s,
         "error_logs": [] if success else [error_summary(case_dir)],
+        **({"equations_not_solved": not_solved} if (not_solved := skipped_equations.check_case(case_dir)) else {}),
     }
     if mesh_rejection and not success:
         run_result["mesh_check_failed"] = mesh_rejection[:3000]

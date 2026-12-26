@@ -62,6 +62,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from cfd_langgraph import skipped_equations
+
 MACHINE = "perlmutter"
 CORES_PER_NODE = 128          # Perlmutter CPU node, physical cores
 CHUNK = 16 * 1024 * 1024      # the SF API refuses an upload body over ~16-32 MB (413)
@@ -244,6 +246,44 @@ def needed_files(cmds: str) -> List[str]:
             if before == "foamDictionary" and {"system", "constant"} & set(token.split("/")[:-1]):
                 out.append(token)
     return list(dict.fromkeys(out))
+
+
+def solving_cases(cmds: str) -> List[str]:
+    """The case folders ("." for the job's own) checked commands solve in."""
+    out: List[str] = []
+    for line in cmds.splitlines():
+        tokens = shlex.split(line)
+        if any(t.endswith("Foam") and t in ALLOWED_APPS for t in tokens) and "-postProcess" not in tokens:
+            out.append(tokens[tokens.index("-case") + 1].rstrip("/") if "-case" in tokens[:-1] else ".")
+    return list(dict.fromkeys(out))
+
+
+def _job_logs(cmds: str) -> List[str]:
+    """The log files a job's checked commands write."""
+    out: List[str] = []
+    for line in cmds.splitlines():
+        tokens = shlex.split(line)
+        out += [b for a, b in zip(tokens, tokens[1:]) if a == ">" and b.startswith("log.")]
+    return list(dict.fromkeys(out))
+
+
+def _not_solved(pm: Any, rec: Dict[str, Any], folder: str) -> List[str]:
+    """What to say about equations this job is not solving, from its logs."""
+    logs = _job_logs(str(rec.get("commands") or ""))
+    if not logs:
+        return []
+    _, out = run_remote(pm, f"cd {shlex.quote(folder)} && " + "; ".join(
+        f"echo LOG {shlex.quote(l)}; [ -f {shlex.quote(l)} ] && {skipped_equations.command(shlex.quote(l))}"
+        for l in logs) + "; true")
+    tables: Dict[str, List[str]] = {}
+    current = ""
+    for line in out.splitlines():
+        if line.startswith("LOG "):
+            current = line[len("LOG "):].strip()
+        elif current:
+            tables.setdefault(current, []).append(line)
+    found = {l: skipped_equations.not_solved("\n".join(t)) for l, t in tables.items()}
+    return [skipped_equations.advice(f, l) for l, f in found.items() if f]
 
 
 def _missing_message(missing: List[str], top: List[str], where: str) -> str:
@@ -776,6 +816,10 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         if not why and missing:
             why = _missing_message(missing, sorted(c.name for c in Path(case_dir).iterdir()
                                                    if not c.name.startswith("processor")), "the case folder")
+        for sub in ([] if why else solving_cases(cmds)):
+            control = Path(case_dir) / sub / "system" / "controlDict"
+            if control.is_file() and skipped_equations.messages_off(control.read_text(errors="replace")):
+                why = f"{control.relative_to(case_dir)} {skipped_equations.MESSAGES_OFF}"
         if why:
             return {"ok": False, "error": why}
     data = b"" if earlier else pack_case(case_dir, decomposed=decomposed)
@@ -827,6 +871,13 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
                     if missing:
                         return {"ok": False, "error": _missing_message(
                             missing, [v for k, _, v in marked if k == "HAS"], f"job {rerun_of}'s folder")}
+                for sub in solving_cases(cmds):
+                    _, out = run_remote(pm, f"cat {shlex.quote(f'{remote}/{sub}/system/controlDict')}")
+                    if skipped_equations.messages_off(out):
+                        return {"ok": False, "error": f"in job {rerun_of}'s folder, {sub}/system/controlDict "
+                                                      f"{skipped_equations.MESSAGES_OFF} (foamDictionary "
+                                                      "system/controlDict -entry DebugSwitches/SolverPerformance -set 1 "
+                                                      "can go into the commands of a job of its own)"}
             else:
                 remote = f"{study_root}/{name}_{stamp}"
                 code, out = run_remote(pm, f"mkdir -p {shlex.quote(remote)}")
@@ -977,6 +1028,8 @@ def job_status(out_dir: Path, job_id: str, tail_lines: int = 30) -> Dict[str, An
     folder = _job_folder(rec)
     if not folder:
         return {"ok": False, "error": f"job {job_id}'s recorded folder is not one this study was given"}
+    not_solved: List[str] = []
+    stopped = False
     with connect(cfg) as (client, pm):
         info = _sacct(pm, job_id)
         tail = ""
@@ -984,6 +1037,11 @@ def job_status(out_dir: Path, job_id: str, tail_lines: int = 30) -> Dict[str, An
             _, tail = run_remote(pm, f"cd {shlex.quote(folder)} && tail -n {int(tail_lines)} "
                                      f"slurm-{int(job_id)}.out; echo; cat hpc_exit.txt 2>/dev/null "
                                      "| sed 's/^/run exit code: /'")
+            not_solved = _not_solved(pm, rec, folder)
+            if not_solved and info["state"] == "RUNNING":
+                # Every further hour would be spent on a run that is not of
+                # the model asked for.
+                stopped = run_remote(pm, f"scancel {int(job_id)}")[0] == 0
     if not info:
         return {"ok": False, "error": f"sacct has no record of job {job_id} yet; try again shortly"}
     changes: Dict[str, Any] = {"state": info["state"]}
@@ -993,7 +1051,9 @@ def job_status(out_dir: Path, job_id: str, tail_lines: int = 30) -> Dict[str, An
     rec.update(changes)
     _update_job(out_dir, job_id, **changes)
     return {"ok": True, "job_id": str(job_id), **info, "finished": info["state"] in TERMINAL,
-            "output_tail": tail[-4000:], "used_node_hours": rec.get("used_node_hours")}
+            "output_tail": tail[-4000:], "used_node_hours": rec.get("used_node_hours"),
+            **({"equations_not_solved": not_solved} if not_solved else {}),
+            **({"stopped_by_harness": "The job was cancelled because of equations_not_solved."} if stopped else {})}
 
 
 def _nersc_unavailable(exc: Exception) -> bool:

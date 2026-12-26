@@ -92,6 +92,10 @@ BOARD = ActivityBoard()
 # prompt_toolkit, which is optional (see ``ui.available()``).
 STEERING_QUEUE: List[str] = []
 
+# Messages delivered to a helper agent, because the pause fell inside one, that
+# the main agent has yet to read. It reads them before its next model call.
+MAIN_AGENT_MESSAGES: List[str] = []
+
 
 def format_duration(seconds: float) -> str:
     """Compact and stable in width: 42s, 7m12s, 3h04m."""

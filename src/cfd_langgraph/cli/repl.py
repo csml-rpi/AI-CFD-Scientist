@@ -19,7 +19,7 @@ from cfd_langgraph.llm.factory import create_langchain_llm
 from cfd_langgraph.llm import token_usage_logger
 from cfd_langgraph.manager import build_manager
 from cfd_langgraph.cli import ui
-from cfd_langgraph.cli.activity import BOARD, STEERING_QUEUE
+from cfd_langgraph.cli.activity import BOARD, MAIN_AGENT_MESSAGES, STEERING_QUEUE
 from cfd_langgraph.manager.control import GLOBAL_INTERRUPT
 
 BANNER = "cfd-scientist  (Ctrl-C pauses before the next tool call, no work lost — press it again to force-quit instead of waiting)"
@@ -188,6 +188,15 @@ def _pending_interrupts(graph: Any, config: Dict[str, Any]) -> List[Any]:
         for interrupt_obj in getattr(task, "interrupts", None) or []:
             pending.append(interrupt_obj)
     return pending
+
+
+def _paused_in_helper(graph: Any, config: Dict[str, Any], actions: List[Dict[str, Any]]) -> bool:
+    """Whether the paused calls are a helper agent's rather than the main
+    agent's own, which are the ones in its latest message."""
+    messages = (getattr(graph.get_state(config), "values", None) or {}).get("messages") or []
+    calls = getattr(messages[-1], "tool_calls", None) if messages else None
+    own = [(c.get("name"), c.get("args") or {}) for c in calls or []]
+    return any((a.get("name"), a.get("args") or {}) not in own for a in actions)
 
 
 def _describe_hypotheses(out_dir: Path) -> None:
@@ -365,6 +374,13 @@ def _handle_interrupt(
                 print("(a pending Ctrl-C pause request was cleared; press Ctrl-C again to pause)")
             break
         if verb == "send" and queued and not is_hypothesis_gate:
+            # A pause inside a helper hands the message to that helper, which
+            # finishes its own errand and says nothing of it: "submit nothing
+            # more" twice never reached the manager
+            # (pitching_wing_rans_vs_iddes_20261214, 2026-12-26).
+            if _paused_in_helper(graph, config, all_actions):
+                MAIN_AGENT_MESSAGES.extend(queued)
+                print("(a helper agent was working; the main agent reads your message as soon as it is back)")
             STEERING_QUEUE.clear()
             GLOBAL_INTERRUPT.clear()
             break

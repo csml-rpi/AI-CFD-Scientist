@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from deepagents import FilesystemPermission, create_deep_agent
 
@@ -474,6 +474,32 @@ _IMPL_NO_PROGRESS_REFUSE = int(os.environ.get("CFD_SCIENTIST_IMPL_NO_PROGRESS_RE
 _IMPL_PIPELINE_TOOLS = {"impl_run", "impl_verify", "impl_continue"}
 
 
+def build_user_message_middleware() -> Any:
+    """Gives the main agent the messages a helper agent got in its place."""
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.messages import HumanMessage
+
+    from cfd_langgraph.cli.activity import MAIN_AGENT_MESSAGES
+
+    def _deliver() -> Optional[Dict[str, Any]]:
+        if not MAIN_AGENT_MESSAGES:
+            return None
+        text = "\n".join(MAIN_AGENT_MESSAGES)
+        MAIN_AGENT_MESSAGES.clear()
+        return {"messages": [HumanMessage(content=(
+            "The user sent this while a helper agent was working. It is meant for you; adjust the plan before "
+            f"going on:\n{text}"))]}
+
+    class UserMessages(AgentMiddleware):
+        def before_model(self, state: Any, runtime: Any) -> Optional[Dict[str, Any]]:
+            return _deliver()
+
+        async def abefore_model(self, state: Any, runtime: Any) -> Optional[Dict[str, Any]]:
+            return _deliver()
+
+    return UserMessages()
+
+
 def build_impl_progress_middleware(out_dir: Path) -> Any:
     """In an implementation study, keep the manager on the pipeline: after
     ``_IMPL_NO_PROGRESS_NOTE`` tool calls without impl_run/impl_verify/
@@ -678,7 +704,8 @@ def build_manager(
             + built["hpc_tools"],
             refusal_stop=_MANAGER_REFUSAL_STOP, status_file=out_dir / "stuck.json",
         )
-        + [build_study_mode_middleware(out_dir), build_impl_progress_middleware(out_dir)],
+        + [build_study_mode_middleware(out_dir), build_impl_progress_middleware(out_dir),
+           build_user_message_middleware()],
         # Every manager tool is watched for a Ctrl-C-requested pause (see
         # control.py) — cost-free until GLOBAL_INTERRUPT is actually set, and
         # the pause always lands *before* a tool runs, never mid-call, so
