@@ -70,11 +70,7 @@ TERMINAL = ("COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEMORY",
             "NODE_FAIL", "PREEMPTED", "BOOT_FAIL", "DEADLINE")
 # What `fetch_results` brings back. Field files of a large 3-D case are
 # gigabytes per time; the light set is what scoring and analysis usually read.
-FETCH = {
-    "light": "log.* postProcessing slurm-*.out hpc_exit.txt",
-    "latest": "log.* postProcessing slurm-*.out hpc_exit.txt @LATEST@",
-    "all": ". --exclude=./processor*",
-}
+FETCH = ("light", "latest", "all")
 
 # The programs a job may run: OpenFOAM-10's applications (the version built on
 # Perlmutter), each of which reads and writes inside its case folder.
@@ -1035,10 +1031,52 @@ def wait_for_job(out_dir: Path, job_id: str, max_wait_s: int = 3600, poll_s: int
         time.sleep(max(15, int(poll_s)))
 
 
+def _is_processor_folder(name: str) -> bool:
+    return name.startswith("processor") and name[len("processor"):][:1].isdigit()
+
+
+def _list_cases_command(remote: str) -> str:
+    """Prints, for the job folder and every case folder below it, a line
+    "CASE <folder>" and then the results that folder holds."""
+    return (f"cd {shlex.quote(remote)} && {{ echo .; find . -maxdepth 6 -name 'processor[0-9]*' -prune "
+            "-o -path './*/system/controlDict' -print | sort; } | while IFS= read -r f; do "
+            "d=\"${f%/system/controlDict}\"; echo \"CASE $d\"; "
+            "(cd \"$d\" && ls -d log.* postProcessing slurm-*.out hpc_exit.txt [0-9]* 2>/dev/null); done; true")
+
+
+def _pick_results(listing: str, what: str) -> Tuple[List[str], Dict[str, str]]:
+    """From ``_list_cases_command``'s output: the paths to pack, and for
+    "latest" the last saved time after 0 of each case folder that has one."""
+    paths: List[str] = []
+    times: Dict[str, Tuple[float, str]] = {}
+    folder = ""
+    for line in listing.splitlines():
+        line = line.strip()
+        if line.startswith("CASE "):
+            folder = line[len("CASE "):]
+            continue
+        if not line or not folder:
+            continue
+        if line.startswith("log.") or line == "postProcessing" or (
+                folder == "." and (line == "hpc_exit.txt" or line.startswith("slurm-"))):
+            paths.append(f"{folder}/{line}")
+            continue
+        try:
+            value = float(line)
+        except ValueError:
+            continue
+        if value > times.get(folder, (0.0, ""))[0]:
+            times[folder] = (value, line)
+    if what != "latest":
+        return paths, {}
+    return paths + [f"{f}/{t}" for f, (_, t) in times.items()], {f: t for f, (_, t) in times.items()}
+
+
 def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, Any]:
-    """Copy the job's results back into the local case folder.
-    what: light (logs, postProcessing, Slurm output), latest (light plus the
-    last time folder) or all (everything except processor* folders)."""
+    """Copy the job's results back into the local case folder, those of the
+    case folders inside it too (a job may solve in <folder>/stationary).
+    what: light (logs, postProcessing, Slurm output), latest (light plus each
+    case folder's last time) or all (everything except processor* folders)."""
     from cfd_langgraph.case_sandbox import Refused, require_contained
     try:
         require_contained("Bringing Perlmutter results into the study", out_dir)
@@ -1055,12 +1093,17 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
     remote = _job_folder(rec)
     if not remote:
         return {"ok": False, "error": f"job {job_id}'s recorded folder is not one this study was given"}
-    sel = FETCH[what]
-    if "@LATEST@" in sel:
-        latest = ("$(ls -d [0-9]* 2>/dev/null | sort -g | tail -1)")
-        sel = sel.replace("@LATEST@", latest)
     name = f"results_{int(job_id)}.tgz"
+    last_times: Dict[str, str] = {}
     with connect(cfg) as (client, pm):
+        if what == "all":
+            sel = "--exclude='processor[0-9]*' --exclude='./results_*.tgz' ."
+        else:
+            code, listing = run_remote(pm, _list_cases_command(remote))
+            paths, last_times = _pick_results(listing, what)
+            if code != 0 or not paths:
+                return {"ok": False, "error": f"found no results in the job's folder on Perlmutter: {listing[-800:]}"}
+            sel = "-- " + " ".join(shlex.quote(p) for p in paths)
         code, out = run_remote(pm, f"cd {shlex.quote(remote)} && rm -f {name} && "
                                    f"tar czf {name} --ignore-failed-read {sel} 2>&1 | tail -5; ls -l {name}", limit_s=FILES_WAIT_S)
         if code != 0 or name not in out:
@@ -1069,7 +1112,7 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
         run_remote(pm, f"rm -f {shlex.quote(remote)}/{name}")
     case_dir = Path(rec["case"])
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-        members = [m for m in tf.getmembers() if not m.name.startswith(("processor", "./processor"))]
+        members = [m for m in tf.getmembers() if not any(_is_processor_folder(part) for part in Path(m.name).parts)]
         tf.extractall(case_dir, members=members, filter="data")
     with _ledger_lock(out_dir):
         jobs, rec = _job_record(out_dir, job_id)
@@ -1077,7 +1120,15 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
             rec.setdefault("fetched", []).append({"what": what, "at": time.strftime("%Y%m%d_%H%M%S"),
                                                   "mb": round(len(data) / 1e6, 1)})
             _save_jobs(out_dir, jobs)
-    return {"ok": True, "case": str(case_dir), "mb": round(len(data) / 1e6, 1), "files": len(members)}
+    result: Dict[str, Any] = {"ok": True, "case": str(case_dir), "mb": round(len(data) / 1e6, 1), "files": len(members)}
+    if what == "latest":
+        result["last_times"] = last_times
+        if not last_times:
+            result["note"] = ("No case folder of this job holds an assembled time after 0: the fields may still be "
+                              "in processor* folders only. A small job on the same folder (rerun_of) with "
+                              "reconstructPar -latestTime (-case <folder> when the case is in a folder below) "
+                              "assembles them; the solver need not run again.")
+    return result
 
 
 def newly_ended(out_dir: Path, watched: Dict[str, str]) -> List[Dict[str, str]]:

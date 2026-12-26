@@ -15278,7 +15278,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         """Copy a job's results back into its local case folder.
         what: light (log files, postProcessing, the Slurm output), latest
         (light plus the last time folder's fields) or all (everything except
-        processor* folders). Field files of a large 3-D case run to gigabytes;
+        processor* folders). Case folders inside the job's folder (e.g.
+        stationary/) are included; last_times says which time came back for
+        each. Field files of a large 3-D case run to gigabytes;
         fetch them only when a local tool needs them."""
         result = _hpc_call("fetch_results", str(job_id), what=str(what))
         if result.get("ok"):

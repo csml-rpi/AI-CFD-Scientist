@@ -15,6 +15,8 @@ ledger and their hours were not counted against the study's cap.
 6. The file check refuses a coded function object but not the word "encoded",
    and the framework's own notes are neither checked nor uploaded.
 7. A link to a file of the same case is uploaded; one leading out is refused.
+8. A download brings the results of case folders inside the job's folder too
+   (stationary/), and never a processor folder.
 
 Nothing here reaches Perlmutter. Run: python scripts/test_hpc_ledger_parallel.py
 """
@@ -262,3 +264,48 @@ with tempfile.TemporaryDirectory() as tmp:
             check(True, "a refused key ends the wait")
     finally:
         P.job_status, P.time.sleep = real, pause
+
+# 8. Results in a case folder below the job's own come back too.
+import subprocess  # noqa: E402
+
+with tempfile.TemporaryDirectory() as tmp:
+    remote, study, local = Path(tmp, "remote/job a"), Path(tmp, "study"), Path(tmp, "study/cases/c1")
+    local.mkdir(parents=True)
+    for f in ("system/controlDict", "slurm-9.out", "hpc_exit.txt", "log.top", "processor0/0.25/U", "results_1.tgz",
+              "stationary/system/controlDict", "stationary/0/U", "stationary/0.05/U", "stationary/0.25/U",
+              "stationary/0.25/uniform/time", "stationary/postProcessing/forces/0/forceCoeffs.dat",
+              "stationary/processor3/0.3/U", "stationary/processor3/system/controlDict", "template/system/controlDict",
+              "template/0/U"):
+        Path(remote, f).parent.mkdir(parents=True, exist_ok=True)
+        Path(remote, f).write_text(f)
+
+    def shell(pm, command, limit_s=0):
+        r = subprocess.run(["bash", "-c", command], capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+
+    saved = P.run_remote, P.download_file, P.connect, P._job_folder
+    P.run_remote, P.download_file = shell, lambda pm, f: Path(f).read_bytes()
+    P.connect, P._job_folder = contextmanager(lambda cfg: iter([(None, None)])), lambda rec: str(remote)
+    try:
+        P._save_jobs(study, [{"job_id": "9", "case": str(local), "state": "COMPLETED"}])
+
+        def fetched(what):
+            r = P.fetch_results(study, "9", what=what)
+            return r, {str(f.relative_to(local)) for f in local.rglob("*") if f.is_file()}
+
+        r, got = fetched("light")
+        check(r.get("ok") and got == {"slurm-9.out", "hpc_exit.txt", "log.top",
+                                       "stationary/postProcessing/forces/0/forceCoeffs.dat"},
+              f"light brings the inner case's force history ({r.get('error', '')})")
+        r, got = fetched("latest")
+        check(r.get("last_times") == {"./stationary": "0.25"} and "stationary/0.25/uniform/time" in got
+              and "stationary/0.05/U" not in got, "latest brings the inner case's last time and names it")
+        r, got = fetched("all")
+        check("stationary/0.05/U" in got and "results_1.tgz" not in got and not any("processor" in g for g in got),
+              "all leaves out processor folders at every level")
+        for t in ("0.05", "0.25"):
+            subprocess.run(["rm", "-r", str(remote / "stationary" / t)], check=True)
+        r, got = fetched("latest")
+        check(r.get("ok") and "reconstructPar" in r.get("note", ""), "no assembled time is said, with the way to get one")
+    finally:
+        P.run_remote, P.download_file, P.connect, P._job_folder = saved
