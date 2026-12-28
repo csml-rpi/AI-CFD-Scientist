@@ -220,6 +220,10 @@ def check_commands(text: str, mpi_launch: str) -> Tuple[str, str]:
                         f"'{mpi_launch} -n 480 pimpleFoam -parallel > log.pimpleFoam 2>&1' or "
                         "'foamDictionary system/controlDict -entry endTime -set 0.4'; edit files here "
                         "before submitting instead")
+        if launch and not head and "-parallel" in tokens[1:]:
+            return "", (f"line {line!r}: -parallel without a launcher starts one process, which OpenFOAM "
+                        "refuses, and the job stops there; write "
+                        f"'{mpi_launch} -n <ranks> {tokens[0]} -parallel ...'")
         for token in tokens[1:]:
             why = _bad_argument(token)
             if why:

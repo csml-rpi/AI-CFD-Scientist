@@ -196,6 +196,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check((run / "during.txt").read_text() == "" and (run / "hpc_exit.txt").read_text().strip() == "1",
           "an earlier job's exit code is not read as this one's")
 
+    # A parallel program without its launcher aborts at the start of the job.
+    check("without a launcher" in P.check_commands("checkMesh -parallel -latestTime > log.c 2>&1", "srun --mpi=pmix")[1],
+          "-parallel without a launcher is refused")
+    check(P.check_commands("srun --mpi=pmix -n 480 checkMesh -parallel -latestTime > log.c 2>&1", "srun --mpi=pmix")[1] == "",
+          "-parallel with its launcher is allowed")
+
     # A misspelt or missing option is refused before the job queues, when OpenFOAM 10 is here to ask.
     if P._app_options("foamDictionary"):
         L = "srun --mpi=pmix"
