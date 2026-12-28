@@ -241,6 +241,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check(P.needed_files("foamDictionary a/system/controlDict -entry endTime -set 1\n"
                          "srun -n 4 pimpleFoam -parallel -case a > log.p 2>&1\nfoamDictionary 0/U -entry x\npimpleFoam")
           == ["a/system/controlDict"], "the files the commands need are found")
+    check(P.needed_files("foamDictionary processor0/0.75/U -entry FoamFile\ndecomposePar\nfoamDictionary processor0/0/U -entry FoamFile")
+          == ["processor0/0.75/U"], "a saved field read before the job writes any is needed, a later one is not")
     fake, out, case = setup(tmp, "needs")
     cmds = "foamDictionary {}system/controlDict -entry endTime -set 0.3"
     r = P.submit_case(out, case, nodes=4, time_limit="01:00:00", commands=cmds.format("stationary/"))

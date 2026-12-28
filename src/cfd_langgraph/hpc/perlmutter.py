@@ -260,14 +260,20 @@ def check_commands(text: str, mpi_launch: str) -> Tuple[str, str]:
 def needed_files(cmds: str) -> List[str]:
     """The files checked commands cannot start without, relative to the job's
     folder: the controlDict of each -case, and the system/ or constant/ file
-    foamDictionary edits. The programs a job may run create none of these."""
+    foamDictionary edits, which no program a job may run creates. Also a saved
+    processorN/<time>/<field> read before anything in the job could write it:
+    pointDisplacement, which solid-body motion never saves, ended the SA steady
+    start of pitching_wing_rans_vs_iddes_20261214 23 s in (job 64073669)."""
     out: List[str] = []
+    only_read = True
     for line in cmds.splitlines():
         tokens = shlex.split(line)
+        only_read = only_read and tokens[:1] in (["foamDictionary"], ["foamListTimes"])
         for before, token in zip(tokens, tokens[1:]):
             if before == "-case":
                 out.append(f"{token.rstrip('/')}/system/controlDict")
-            if before == "foamDictionary" and {"system", "constant"} & set(token.split("/")[:-1]):
+            if before == "foamDictionary" and ({"system", "constant"} & set(token.split("/")[:-1])
+                                               or only_read and re.match(r"processor\d+/", token)):
                 out.append(token)
     return list(dict.fromkeys(out))
 
@@ -873,7 +879,8 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
         record["after"] = str(after)
     if not earlier:
         why = check_case_files(case_dir, decomposed)
-        missing = [f for f in needed_files(cmds) if not (Path(case_dir) / f).is_file()]
+        missing = [f for f in needed_files(cmds)
+                   if not any((Path(case_dir) / name).is_file() for name in (f, f"{f}.gz"))]
         if not why and missing:
             why = _missing_message(missing, sorted(c.name for c in Path(case_dir).iterdir()
                                                    if not c.name.startswith("processor")), "the case folder")
@@ -926,7 +933,7 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
                 needs = needed_files(cmds)
                 if needs:
                     _, out = run_remote(pm, f"cd {shlex.quote(remote)} && for f in {' '.join(map(shlex.quote, needs))}; "
-                                            'do [ -f "$f" ] || echo "MISSING=$f"; done; '
+                                            'do [ -f "$f" ] || [ -f "$f.gz" ] || echo "MISSING=$f"; done; '
                                             'for f in *; do case "$f" in processor*) ;; *) echo "HAS=$f";; esac; done')
                     marked = [l.strip().partition("=") for l in out.splitlines()]
                     missing = [v for k, _, v in marked if k == "MISSING"]
