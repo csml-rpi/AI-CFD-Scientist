@@ -746,6 +746,42 @@ def _over_limits(jobs: List[Dict[str, Any]], cost: float, cfg: HpcConfig) -> str
     return ""
 
 
+def _continues_from(pm: Any, remote: str) -> Dict[str, Any]:
+    """What an earlier job left in its processor folders at the last saved time,
+    {} when it is not decomposed. A helper told to check all 480 folders before it
+    continued a run had no tool for it, and cancelled and resubmitted a good job
+    four times (pitching_wing_rans_vs_iddes_20261214, 64072765 to 64073413)."""
+    # About 40 s for 480 folders; a scan cut short reports nothing, not missing files.
+    command = (f"cd {shlex.quote(remote)} && [ -d processor0 ] && set -o pipefail && "
+               "t=$(ls processor0 | grep -E '^[0-9.]+(e-?[0-9]+)?$' | sort -g | tail -1) && "
+               "echo \"TIME=$t\" && echo \"FOLDERS=$(ls -d processor[0-9]* | wc -l)\" && "
+               "{ timeout 120 find processor[0-9]*/ -maxdepth 0 -printf \"%p$t\\n\" | "
+               "xargs -P 8 -n 60 sh -c 'for d; do [ -d \"$d\" ] && find \"$d\" -maxdepth 1 -type f -size +0 "
+               "-printf \"FILE=%f\\n\"; done; true' sh | sort | uniq -c; } && echo DONE=1")
+    try:
+        _, out = run_remote(pm, command, limit_s=FILES_WAIT_S)
+    except Exception:  # the report is extra: the job goes in without it
+        return {}
+    if "DONE=1" not in out:
+        return {}
+    time_name, folders, files = "", 0, {}
+    for line in out.splitlines():
+        head, eq, value = line.strip().partition("=")
+        if not eq:
+            continue
+        if head == "TIME":
+            time_name = value
+        elif head == "FOLDERS" and value.strip().isdigit():
+            folders = int(value)
+        elif head.endswith(" FILE") and head.split()[0].isdigit():
+            files[value] = int(head.split()[0])
+    if not time_name or not folders:
+        return {}
+    return {"last_saved_time": time_name, "processor_folders": folders,
+            "files_in_every_folder": sorted(f for f, n in files.items() if n == folders),
+            "files_missing_or_empty_in_some": {f: folders - n for f, n in sorted(files.items()) if n != folders}}
+
+
 def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 0, time_limit: str = "01:00:00",
                 qos: str = "regular", commands: str = "", label: str = "",
                 decomposed: bool = False, rerun_of: str = "", after: str = "") -> Dict[str, Any]:
@@ -824,6 +860,7 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
                 "error": f"not submitted: {why}. Submitting to Perlmutter is switched on by the person "
                          "who launches the study; report that the case is ready and how much it would cost."}
     earlier = None
+    found: Dict[str, Any] = {}
     jobs = load_jobs(out_dir)
     if after and not any(str(j.get("job_id")) == str(after) for j in jobs):
         return {"ok": False, "error": f"job {after} is not one this study submitted"}
@@ -885,6 +922,7 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
                 # An extension of the SA start named stationary/, which that job's
                 # folder does not have, and failed after 2 h in the queue
                 # (pitching_wing_rans_vs_iddes_20261214, job 63891011).
+                found = _continues_from(pm, remote)
                 needs = needed_files(cmds)
                 if needs:
                     _, out = run_remote(pm, f"cd {shlex.quote(remote)} && for f in {' '.join(map(shlex.quote, needs))}; "
@@ -926,7 +964,8 @@ def submit_case(out_dir: Path, case_dir: Path, *, nodes: int = 1, ntasks: int = 
     finally:
         _drop_reservation(out_dir, reservation)
     return {"ok": True, "job_id": record["job_id"], "remote_dir": remote, "requested_node_hours": cost,
-            "study_node_hours_committed": committed, "study_node_hours_max": cfg.max_node_hours}
+            "study_node_hours_committed": committed, "study_node_hours_max": cfg.max_node_hours,
+            **({"continues_from": found} if found else {})}
 
 
 def _inside(remote: str, root: str) -> bool:

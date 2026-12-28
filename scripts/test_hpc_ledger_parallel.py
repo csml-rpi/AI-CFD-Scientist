@@ -202,6 +202,21 @@ with tempfile.TemporaryDirectory() as tmp:
     check(P.check_commands("srun --mpi=pmix -n 480 checkMesh -parallel -latestTime > log.c 2>&1", "srun --mpi=pmix")[1] == "",
           "-parallel with its launcher is allowed")
 
+    # Continuing an earlier job says what every processor folder holds at the last saved time.
+    left = Path(tmp) / "left"
+    for i in range(12):
+        for t in ("0", "0.5", "0.75", "constant"):
+            (left / f"processor{i}" / t).mkdir(parents=True)
+            for f in ("U.gz", "p.gz"):
+                (left / f"processor{i}" / t / f).write_text("x")
+    (left / "processor7" / "0.75" / "p.gz").write_text("")
+    real, P.run_remote = P.run_remote, lambda pm, cmd, limit_s=0: (0, subprocess.run(["bash", "-c", cmd], capture_output=True, text=True).stdout)
+    r = P._continues_from(None, str(left))
+    check(r == {"last_saved_time": "0.75", "processor_folders": 12, "files_in_every_folder": ["U.gz"],
+                "files_missing_or_empty_in_some": {"p.gz": 1}}, f"what every processor folder holds is reported: {r}")
+    check(P._continues_from(None, str(Path(tmp))) == {}, "a folder that is not decomposed reports nothing")
+    P.run_remote = real
+
     # OpenFOAM 10 joins nested entry names with '/'; a dotted name adds a stray entry and exits 0.
     for entry in ("divSchemes.div(phi,U)", "ddtSchemes.default", "functions.forces.log"):
         check("with '/'" in P.check_commands(f"foamDictionary system/x -entry '{entry}' -set 1", "srun")[1], f"refused: {entry}")
