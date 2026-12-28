@@ -15280,8 +15280,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         (light plus the last time folder's fields) or all (everything except
         processor* folders). Case folders inside the job's folder (e.g.
         stationary/) are included; last_times says which time came back for
-        each. Field files of a large 3-D case run to gigabytes;
-        fetch them only when a local tool needs them."""
+        each. written names the files, relative to the folder in case. Field
+        files of a large 3-D case run to gigabytes; fetch them only when a
+        local tool needs them."""
         result = _hpc_call("fetch_results", str(job_id), what=str(what))
         if result.get("ok"):
             file_ledger.note(out_dir, Path(result["case"]), f"manager: hpc_fetch_results {job_id}",

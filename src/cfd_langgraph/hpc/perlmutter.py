@@ -1132,6 +1132,10 @@ def _pick_results(listing: str, what: str) -> Tuple[List[str], Dict[str, str]]:
     return paths + [f"{f}/{t}" for f, (_, t) in times.items()], {f: t for f, (_, t) in times.items()}
 
 
+# How many of the copied files a download names, largest first.
+FETCH_NAMES = 40
+
+
 def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, Any]:
     """Copy the job's results back into the local case folder, those of the
     case folders inside it too (a job may solve in <folder>/stationary).
@@ -1171,16 +1175,27 @@ def fetch_results(out_dir: Path, job_id: str, what: str = "light") -> Dict[str, 
         data = download_file(pm, f"{remote}/{name}")
         run_remote(pm, f"rm -f {shlex.quote(remote)}/{name}")
     case_dir = Path(rec["case"])
+    earlier: List[str] = []
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
         members = [m for m in tf.getmembers() if not any(_is_processor_folder(part) for part in Path(m.name).parts)]
         tf.extractall(case_dir, members=members, filter="data")
     with _ledger_lock(out_dir):
         jobs, rec = _job_record(out_dir, job_id)
         if rec is not None:
+            earlier = [f["at"] for f in rec.get("fetched") or [] if f.get("what") == what]
             rec.setdefault("fetched", []).append({"what": what, "at": time.strftime("%Y%m%d_%H%M%S"),
                                                   "mb": round(len(data) / 1e6, 1)})
             _save_jobs(out_dir, jobs)
-    result: Dict[str, Any] = {"ok": True, "case": str(case_dir), "mb": round(len(data) / 1e6, 1), "files": len(members)}
+    written = sorted((m.size, os.path.normpath(m.name)) for m in members if m.isfile())[::-1]
+    result: Dict[str, Any] = {"ok": True, "case": str(case_dir), "mb": round(len(data) / 1e6, 1), "files": len(written),
+                              "written": [f"{n} ({size} bytes)" for size, n in written[:FETCH_NAMES]]}
+    if len(written) > FETCH_NAMES:
+        result["written"].append(f"... and {len(written) - FETCH_NAMES} smaller files")
+    if earlier and rec is not None and rec.get("state") in TERMINAL:
+        # One helper after another copied the same finished job, five times in
+        # an hour: only a file count came back (pitching_wing_rans_vs_iddes_20261214).
+        result["already_here"] = (f"These results were copied into the case folder before ({', '.join(earlier[-3:])}). The job "
+                                  "has ended, so another copy brings nothing new: read the files listed in written.")
     if what == "latest":
         result["last_times"] = last_times
         if not last_times:

@@ -297,6 +297,9 @@ with tempfile.TemporaryDirectory() as tmp:
         check(r.get("ok") and got == {"slurm-9.out", "hpc_exit.txt", "log.top",
                                        "stationary/postProcessing/forces/0/forceCoeffs.dat"},
               f"light brings the inner case's force history ({r.get('error', '')})")
+        check(any(w.startswith("stationary/postProcessing/forces/0/forceCoeffs.dat (") for w in r["written"])
+              and len(r["written"]) == r["files"] and "already_here" not in r, "the files that came back are named")
+        check("already_here" in fetched("light")[0], "a finished job copied again is said to be here already")
         r, got = fetched("latest")
         check(r.get("last_times") == {"./stationary": "0.25"} and "stationary/0.25/uniform/time" in got
               and "stationary/0.05/U" not in got, "latest brings the inner case's last time and names it")
