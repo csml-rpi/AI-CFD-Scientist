@@ -202,11 +202,19 @@ with tempfile.TemporaryDirectory() as tmp:
     check(P.check_commands("srun --mpi=pmix -n 480 checkMesh -parallel -latestTime > log.c 2>&1", "srun --mpi=pmix")[1] == "",
           "-parallel with its launcher is allowed")
 
+    # OpenFOAM 10 joins nested entry names with '/'; a dotted name adds a stray entry and exits 0.
+    for entry in ("divSchemes.div(phi,U)", "ddtSchemes.default", "functions.forces.log"):
+        check("with '/'" in P.check_commands(f"foamDictionary system/x -entry '{entry}' -set 1", "srun")[1], f"refused: {entry}")
+    for entry in ("divSchemes/div(phi,U)", "solvers/alpha.water", "alpha.water"):
+        check(P.check_commands(f"foamDictionary system/x -entry '{entry}' -set 1", "srun")[1] == "", f"allowed: {entry}")
+
     # A misspelt or missing option is refused before the job queues, when OpenFOAM 10 is here to ask.
     if P._app_options("foamDictionary"):
         L = "srun --mpi=pmix"
         check("no option -case" in P.check_commands("foamDictionary -case a system/controlDict -entry endTime -set 1", L)[1],
               "foamDictionary -case is refused")
+        check("no option -dry-run" in P.check_commands(f"{L} -n 480 simpleFoam -parallel -dry-run > log.s 2>&1", L)[1],
+              "an option with a hyphen inside is checked too")
         for good in ("foamDictionary a/system/controlDict -entry omega -set -0.5", "decomposePar -case a -force > log.d 2>&1",
                      f"{L} -n 480 pimpleFoam -parallel -case a > log.p 2>&1", "postProcess -func yPlus -latestTime",
                      "pimpleFoam -postProcess -func wallShearStress", "reconstructPar -latestTime", "checkMesh -allGeometry"):

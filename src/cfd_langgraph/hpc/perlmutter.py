@@ -171,9 +171,29 @@ def _unknown_option(tokens: List[str]) -> str:
     known = frozenset() if "-postProcess" in tokens else _app_options(tokens[0])
     for before, token in zip(tokens, tokens[1:]):
         # Not a value like -0.5, nor the value of the option before it (-set -x).
-        if known and re.fullmatch(r"-[A-Za-z]\w*", token) and token not in known and before not in ("-set", "-add", "-merge"):
+        if known and re.fullmatch(r"-[A-Za-z][\w-]*", token) and token not in known and before not in ("-set", "-add", "-merge"):
             return (f"{tokens[0]} has no option {token} in OpenFOAM 10, so the job would fail at that line; "
                     f"it has {' '.join(sorted(known))}")
+    return ""
+
+
+_DICT_BLOCKS = frozenset("""
+    functions solvers relaxationFactors PIMPLE SIMPLE PISO ddtSchemes gradSchemes divSchemes
+    laplacianSchemes interpolationSchemes snGradSchemes wallDist fluxRequired boundaryField
+    RAS LES DebugSwitches InfoSwitches OptimisationSwitches
+""".split())
+
+
+def _dotted_entry(tokens: List[str]) -> str:
+    """Why a foamDictionary -entry would miss its target, or ''. OpenFOAM 10 joins
+    nested names with '/'; 'ddtSchemes.default' exits 0 and adds a stray entry."""
+    if tokens[0] != "foamDictionary":
+        return ""
+    for before, token in zip(tokens, tokens[1:]):
+        block, dot, rest = token.partition(".")
+        if before == "-entry" and dot and block in _DICT_BLOCKS:
+            return (f"OpenFOAM 10 separates nested entries with '/', so -entry {token!r} would not reach "
+                    f"{rest!r} inside {block}; name each level with '/', starting '{block}/'")
     return ""
 
 
@@ -228,7 +248,7 @@ def check_commands(text: str, mpi_launch: str) -> Tuple[str, str]:
             why = _bad_argument(token)
             if why:
                 return "", f"line {line!r}: argument {token!r} names {why}; a job stays inside its case folder"
-        why = _unknown_option(tokens)
+        why = _unknown_option(tokens) or _dotted_entry(tokens)
         if why:
             return "", f"line {line!r}: {why}"
         out.append(" ".join([*(shlex.quote(t) for t in head), *(shlex.quote(t) for t in tokens), *tail]))
