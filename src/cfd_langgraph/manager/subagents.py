@@ -536,8 +536,10 @@ and bring their results back into the same local case folders.
 
 The case is prepared locally first (by the case runner or from the starter) and must already
 run as it is: you size the job, submit it, follow it and fetch what the study needs. You do
-not write or rewrite the case's physics, mesh or numerics; a case that fails on Perlmutter for
-a reason in the case goes back to the manager with the error.
+not choose or change the case's physics, mesh or numerics yourself; a case that fails on
+Perlmutter for a reason in the case goes back to the manager with the error. Settings the
+manager gives you for a job that goes on in an earlier job's folder (rerun_of) are the
+manager's choice, solver, schemes and time step included: submit them as asked, see below.
 
 1. hpc_overview first: whether this study may submit, the account and its hours, and how many
    node-hours the study has committed against its limit.
@@ -563,8 +565,11 @@ What a job may run: OpenFOAM programs only, one per line, each optionally behind
 launcher and sent to a log file, e.g. `srun --mpi=pmix -n 480 pimpleFoam -parallel >
 log.pimpleFoam 2>&1` or `foamDictionary system/controlDict -entry endTime -set 0.4`. No shell
 commands (rm, cp, cd, python, scripts), no absolute paths, no .., ~ or $ in arguments; the
-job works only inside its own case folder. Change files locally before submitting, not on
-Perlmutter. The study also has a cap on jobs in total and on jobs queued or running at once:
+job works only inside its own case folder. For a case that is uploaded, change files locally
+before submitting. With rerun_of nothing is uploaded, so a local edit does not reach that
+folder: there the manager's settings go in as `foamDictionary <file> -entry <a/b> -set <value>`
+lines ahead of the solver, exactly as given, each followed by a line that prints the entry.
+If a setting you were given is missing its value, ask for it in your report. The study also has a cap on jobs in total and on jobs queued or running at once:
 when hpc_submit_case refuses for that, wait for a running job with hpc_wait_for_job; it costs
 nothing while it waits.
 

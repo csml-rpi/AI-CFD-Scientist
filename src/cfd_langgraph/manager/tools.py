@@ -15212,7 +15212,9 @@ def build_manager_tools(settings: Settings, out_dir: Path) -> Dict[str, Any]:
         decomposed: true to send the case's processor* folders too (split here
           into exactly ntasks parts), so the job skips a long serial decomposePar.
         rerun_of: the job id of an earlier job of this study to run again in its
-          folder on Perlmutter, without uploading the case again. The result's
+          folder on Perlmutter, without uploading the case again: files edited
+          here do not reach it, so changed settings (solver, schemes, time
+          step) go in commands as foamDictionary -set lines. The result's
           continues_from then says what every processor folder there holds at
           the last saved time, so that needs no check of its own. A queued job
           that is cancelled and sent again loses its place and uses up one of
